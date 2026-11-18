@@ -6801,7 +6801,7 @@ export class LosslessBookStore {
       const prior = records.find(r => r.kind === "name_revision_commit" && r.payload.planKey === planKey);
       if (prior) return prior;
       const saved = records.find(r => r.kind === "name_revision_plan" && r.key === planKey);
-      if (!saved || !["direct-translation-4", "direct-translation-5"].includes((this.listTranslationRuns().find(r => r.runId === runId)?.metadata as any)?.workflow?.version))
+      if (!saved || !["direct-translation-4", "direct-translation-5", "direct-translation-6"].includes((this.listTranslationRuns().find(r => r.runId === runId)?.metadata as any)?.workflow?.version))
         throw new Error("naming revision requires a saved protocol-four plan");
       const plan = saved.payload.plan as import("../fullbook/direct-name-revisions.js").NameRevisionPlan;
       if (canonicalJson(historical) !== canonicalJson(saved.payload.historicalPatches)) throw new Error("historical naming patches differ from frozen plan");

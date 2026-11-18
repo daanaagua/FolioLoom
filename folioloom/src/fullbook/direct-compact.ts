@@ -6,6 +6,7 @@ import { stripEpubStructuralMarkers } from "../source/epub-structure.js";
 import { hasInvalidUnicodeScalar, hasProhibitedFormatControl } from "../text/semantic-text.js";
 
 export const DIRECT_COMPACT_VERSION = "direct-translation-5";
+export const DIRECT_ORDINAL_VERSION = "direct-translation-6";
 // Keep the protocol-four prompt immutable for exact resume identity.
 export const DIRECT_COMPACT_SYSTEM_PROMPT = DIRECT_REVISION_SYSTEM_PROMPT.split("\n").filter(line =>
   !line.startsWith("Return JSON:") && !line.startsWith("nameUses records")).concat([
@@ -17,6 +18,10 @@ export const DIRECT_COMPACT_SYSTEM_PROMPT = DIRECT_REVISION_SYSTEM_PROMPT.split(
   "If the same source spelling has distinct catalog referents, append a fifth field with a short literal source quote distinguishing this use. Omit uncertain associations; never assign an unrelated homonym.",
   "referenceNames are earlier model suggestions, not current catalog entries or user-owned rules. Consider only the matching sense. On first use return a new typed name attested to CURRENT source paragraphs; do not propose a revision to a reference with no shared id.",
 ]).join("\n");
+
+export const DIRECT_ORDINAL_SYSTEM_PROMPT = DIRECT_COMPACT_SYSTEM_PROMPT
+  .replaceAll('"paragraph-id"', "0").replaceAll('"paragraphId":"id"', '"paragraphId":0')
+  + "\nParagraph IDs are zero-based JSON integers local to this request. Copy each ID exactly, including in naming evidence and uses.";
 
 export function normalizeNamingReferences(value: readonly DirectName[]): DirectName[] {
   if (!Array.isArray(value) || value.length > 10000) throw new Error("invalid naming reference list");
@@ -41,19 +46,36 @@ export function loadNamingReferences(path: string): DirectName[] {
   return normalizeNamingReferences(value.names);
 }
 
-export function buildCompactPrompt(p: DirectParagraph[], n: DirectName[], neighbors: string[], style: unknown, refs: DirectName[]): string {
+export function buildCompactPrompt(p: DirectParagraph[], n: DirectName[], neighbors: string[], style: unknown, refs: DirectName[], ordinalIds = false): string {
   const names = n.map((name, i) => ({ ...versionedName(name), nameId: `n${i}` }));
   const result = JSON.parse(buildDirectPrompt({ paragraphs: p, names, neighbors, style, candidates: [], seed: false, typed: true, revisioned: true }));
+  if (ordinalIds) result.paragraphs = p.map((paragraph, index) => [index, paragraph.source]);
   result.referenceNames = relevantDirectNames(refs, p).filter(r => !n.some(name => name.source === r.source));
   return JSON.stringify(result);
 }
 
 /** Expand semantic associations, then reuse the evidence/coordinate validator. No global text matching. */
-export function parseCompactTranslation(raw: string, source: DirectParagraph[], shared: DirectName[]) {
+export function parseCompactTranslation(raw: string, source: DirectParagraph[], shared: DirectName[], ordinalIds = false) {
   let data: any;
   try { data = JSON.parse(raw.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/u, "$1")); }
   catch { throw new DirectOutputError("response is not complete JSON"); }
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new DirectOutputError("response is not an object");
+  if (ordinalIds) {
+    const originalId = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+      ? source[value]?.id : undefined;
+    for (const row of Array.isArray(data.paragraphs) ? data.paragraphs : []) {
+      if (Array.isArray(row)) row[0] = originalId(row[0]);
+    }
+    for (const key of ["names", "nameChanges"]) {
+      for (const item of Array.isArray(data[key]) ? data[key] : []) {
+        if (item?.evidence && typeof item.evidence === "object") item.evidence.paragraphId = originalId(item.evidence.paragraphId);
+      }
+    }
+    for (const use of Array.isArray(data.nameUses) ? data.nameUses : []) {
+      if (Array.isArray(use)) use[1] = originalId(use[1]);
+      else if (use && typeof use === "object") use.paragraphId = originalId(use.paragraphId);
+    }
+  }
   const catalog = shared.map(versionedName);
   const byAlias = new Map(catalog.map((n, i) => [`n${i}`, n]));
   const fullId = (id: unknown) => typeof id === "string" ? byAlias.get(id)?.nameId ?? id : id;
@@ -79,7 +101,7 @@ export function parseCompactTranslation(raw: string, source: DirectParagraph[], 
 }
 
 /** Visible JSON estimate plus a conservative reasoning reserve; never split an original paragraph. */
-export function planDirectFragments(p: DirectParagraph[], names: DirectName[], maxOutputTokens: number): DirectParagraph[][] {
+export function planDirectFragments(p: DirectParagraph[], names: DirectName[], maxOutputTokens: number, maxParagraphs = 24): DirectParagraph[][] {
   const budget = Math.max(1, Math.min(6000, Math.floor(maxOutputTokens / 4)));
   const result: DirectParagraph[][] = []; let batch: DirectParagraph[] = [], cost = 0;
   const forms = [...new Set(names.map(n => n.source))];
@@ -89,7 +111,7 @@ export function planDirectFragments(p: DirectParagraph[], names: DirectName[], m
     const candidates = plain.match(/\b[A-Z][a-z]+\b/gu)?.length ?? 0;
     const markers = paragraph.source.length - plain.length;
     const estimate = Math.ceil(plain.length * .6 + markers / 2 + 32 + Math.max(knownUses, candidates) * 18);
-    if (batch.length && (batch.length >= 24 || cost + estimate > budget)) { result.push(batch); batch = []; cost = 0; }
+    if (batch.length && (batch.length >= maxParagraphs || cost + estimate > budget)) { result.push(batch); batch = []; cost = 0; }
     batch.push(paragraph); cost += estimate;
   }
   if (batch.length) result.push(batch);

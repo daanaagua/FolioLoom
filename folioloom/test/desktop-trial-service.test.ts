@@ -8,7 +8,6 @@ import test from "node:test";
 import {
   fauxAssistantMessage,
   fauxProvider,
-  fauxToolCall,
   type Context,
 } from "@earendil-works/pi-ai";
 
@@ -75,40 +74,10 @@ function userText(context: Context): string {
 }
 
 function completedTrialResponse(context: Context) {
-  const prompt = userText(context);
-  const match = /WINDOWS\n\n(\[[\s\S]*?\])\n\nSTABLE TERMS/u.exec(prompt);
-  assert.ok(match?.[1], prompt.slice(0, 500));
-  const windows = JSON.parse(match[1]) as Array<{
-    windowId: string;
-    blocks: Array<{ blockId: string }>;
-  }>;
-  const submission = {
-    windows: windows.map((window) => ({
-      windowId: window.windowId,
-      translations: window.blocks.map((block) => ({
-        blockId: block.blockId,
-        text: "钟声在空荡的庭院上空回响，迟迟不散。",
-      })),
-      notes: [],
-    })),
-  };
-  if (prompt.includes("EXACT FRAME PAIRS")) {
-    const promptLines = prompt.split(/\r?\n/gu).map((line) =>
-      line.replace(/^\d+\.\s+/u, "").trimStart());
-    const responseLines = submission.windows.flatMap((window) =>
-      window.translations.flatMap((translation) => {
-        const begin = promptLines.find((line) => line.startsWith("@@FOLIOLOOM:")
-          && line.endsWith(`:BEGIN:${translation.blockId}@@`));
-        const end = promptLines.find((line) => line.startsWith("@@FOLIOLOOM:")
-          && line.endsWith(`:END:${translation.blockId}@@`));
-        assert.ok(begin && end);
-        return [begin, translation.text, end];
-      }));
-    return fauxAssistantMessage(responseLines.join("\n"));
-  }
-  return fauxAssistantMessage(fauxToolCall("finalize_translation_batch", submission), {
-    stopReason: "toolUse",
-  });
+  const {paragraphs} = JSON.parse(userText(context)) as {paragraphs: [number, string][]};
+  return fauxAssistantMessage(JSON.stringify({
+    paragraphs: paragraphs.map(([id]) => [id, "钟声在空荡的庭院上空回响，迟迟不散。"]),
+  }));
 }
 
 function runtimeFor(

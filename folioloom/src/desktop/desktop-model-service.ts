@@ -248,7 +248,7 @@ export class DesktopModelService {
       this.#credentials.save(profile.providerId, credential);
       this.#preferences.saveState({
         ...state,
-        activeModelProfile: profile,
+        activeModelProfile: report.code === "DIRECT_READY" ? { ...profile, directOnly: true } : profile,
         latestProbe: report,
       });
     } else {

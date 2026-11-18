@@ -29,7 +29,7 @@ async function exhaustedFixture(unknown = false) {
     if (unknown && i === 0) throw new Error("Connection error.");
     const message = context.messages.findLast(m => m.role === "user")!;
     const p = JSON.parse(typeof message.content === "string" ? message.content : message.content.filter(c => c.type === "text").map(c => c.text).join(""));
-    requested.push(p.paragraphs.map(([id]: [string]) => id));
+    requested.push(p.paragraphs.map(([, uniqueSource]: [number, string]) => uniqueSource));
     return fauxAssistantMessage(JSON.stringify({ paragraphs: p.paragraphs.map(([id]: [string]) => [id, "平静的话语。"]), names: [], nameUses: [] }));
   }));
   const storePath = join(root, "book.db"), delegate = faux.provider.streamSimple.bind(faux.provider);

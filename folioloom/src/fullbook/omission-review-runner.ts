@@ -1,3 +1,4 @@
+import { providerUsageReconciled } from "../providers/chat-usage.js";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -131,7 +132,7 @@ function reviewReservation(candidate: OmissionCandidate, limits: OmissionReviewL
 
 function messageUsage(message: AssistantMessage): { knownTokens: number; complete: boolean } {
   const u = message.usage;
-  const complete = !!u && [u.input, u.output, u.cacheRead, u.cacheWrite, u.totalTokens].every(n => Number.isSafeInteger(n) && n >= 0)
+  const complete = !!u && providerUsageReconciled(u) && [u.input, u.output, u.cacheRead, u.cacheWrite, u.totalTokens].every(n => Number.isSafeInteger(n) && n >= 0)
     && u.totalTokens > 0 && u.totalTokens === u.input + u.output + u.cacheRead + u.cacheWrite
     && (u.reasoning === undefined || (Number.isSafeInteger(u.reasoning) && u.reasoning >= 0 && u.reasoning <= u.output));
   return { knownTokens: Number.isSafeInteger(u?.totalTokens) && u.totalTokens > 0 ? u.totalTokens : 0, complete };

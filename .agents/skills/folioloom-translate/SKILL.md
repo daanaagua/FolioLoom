@@ -64,7 +64,7 @@ routes silently. Native direct preflight must succeed before reserving attempts.
 ## Native workflow and task context
 
 In v1.11 and later, new native CLI runs default to direct translation. Use
-`--workflow direct`: new direct-translation-5 runs return typed names with source
+`--workflow direct`: new direct-translation-6 runs return typed names with source
 paragraph evidence alongside translation. Stable entities become book-scoped
 constraints; distinctive terms remain sense-bearing contextual preferences.
 Ordinary or uncertain entries are excluded. SQLite-backed fixed waves collect
@@ -85,7 +85,8 @@ sense. References remain model suggestions; the host filters them by the current
 paragraph group and requires new local evidence before learning them. Keep the
 reference file unchanged on resume. Do not embed a complete prior naming catalog
 in style or task-context text, or promote all learned entries to a user glossary.
-Protocol 5 plans smaller physical requests using paragraph count and estimated
+Protocol 6 uses request-local integer paragraph IDs and a 36-paragraph cap.
+Protocol 5 retains its original identifiers and 24-paragraph cap. Both plan physical requests using paragraph count and estimated
 translation/marker/naming output; logical window commits retain their identities.
 
 The optional `--workflow supervised --supervisor bounded` path retains model
@@ -226,7 +227,7 @@ add an independent model retry loop. Missing usage blocks strict export; never e
 Do not silently translate a book in the control conversation as a fallback.
 
 Protocols 1–4 default to eight total provider attempts, including split fragments.
-Protocol 5 defaults to eight failed attempts; validated successful fragments do not
+Protocols 5 and 6 default to eight failed attempts; validated successful fragments do not
 spend failure credits. Every call still consumes a fixed durable per-window token
 budget and call guard. Restart and increased failure credits never renew those
 limits. Missing usage retains its conservative charge and blocks strict export.
@@ -247,7 +248,7 @@ model, refresh on ordinary restart, renew token envelopes, approve semantic
 failures or reconcile unknown usage. Reuse saved peer responses and committed text;
 do not create a replacement run merely to evade exhausted generation credits.
 
-For protocol 5, a separately authorized token-budget increase uses
+For protocols 5 and 6, a separately authorized token-budget increase uses
 `book direct-recovery extend-budget --store <store> --run <id> --input <grant.json>`.
 Read current recovery status first. The JSON contains requestId, windowId,
 expectedLastRequestId, expectedIdentityHash, expectedTokenLimit, additionalTokens

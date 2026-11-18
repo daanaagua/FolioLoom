@@ -255,7 +255,7 @@ export class DesktopTrialService {
   ): Promise<DesktopTrialResult> {
     controller.signal.throwIfAborted();
     const beforeRuntime = SourceLedger.open(manifestPath);
-    const runtime = await this.#runtime.resolve();
+    const runtime = await this.#runtime.resolve("direct");
     controller.signal.throwIfAborted();
     if (runtime === undefined) {
       throw new DesktopTrialError(
@@ -295,6 +295,7 @@ export class DesktopTrialService {
     controller.signal.throwIfAborted();
     this.#emitProgress("translating");
     const result = await this.#runBook({
+      workflow: "direct",
       manifestPath,
       storePath,
       runMeta: {

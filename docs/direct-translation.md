@@ -22,12 +22,12 @@ that every sentence has been semantically verified.
 
 ## Versioned naming corrections
 
-New native runs use `direct-translation-5`. Existing protocol 1–4 runs retain their
+New native runs use `direct-translation-6`. Existing protocol 1–5 runs retain their
 recorded prompt and identity. Protocol 3 also preserves accepted local wave-plan
 names when a repair omits unchanged entries, provided their source evidence and
 rendering still match the final paragraph.
 
-Protocols 4 and 5 include three bounded naming fields in the normal translation response:
+Protocols 4–6 include three bounded naming fields in the normal translation response:
 
 - `names`: new typed entries with source evidence and a local ID, up to 48.
   An optional entity `sense` distinguishes explicitly different referents.
@@ -67,7 +67,7 @@ npm run folioloom -- book direct-naming status --store project/book.db --run run
 Protocol-four stores require a reader supporting their revision events. Opening an
 older run does not upgrade it or retrospectively rewrite its translations.
 
-Protocol 5 uses short request-local shared IDs (`n0`, `n1`, ...) and compact
+Protocols 5 and 6 use short request-local shared IDs (`n0`, `n1`, ...) and compact
 `nameUses` arrays. `["n0", "p2"]` asserts the semantic association; the host derives
 positions only when the expected target appears exactly once. Repeated targets
 require `["n0", "p2", null, 1]` with an explicit occurrence number. A different
@@ -96,6 +96,11 @@ an entire naming catalog inside a free-form style or task-context field.
 npm run folioloom -- book run --manifest project/source_manifest.json --store project/book.db --config model.yaml --workflow direct --max-concurrency 2 --output project/export
 ```
 
+The CLI selects the wire adapter from the configured provider. Custom named routes
+use the OpenAI-compatible chat adapter and the configured base URL. Desktop model
+setup checks streamed translation JSON. A supervised task using a model validated
+only for direct translation also tests the tool round trip.
+
 Omit `--workflow` for a new native task to select direct generation. Explicit
 legacy planning/review flags select their supervised workflow. External workers
 retain their existing adapter behavior. `--workflow supervised` selects the prior
@@ -108,8 +113,10 @@ calls without a workflow preserve the legacy API default for new stores.
 
 Default source-window targets are 3,600 estimated source tokens, with a 4,800-token
 packing limit and at most six immutable source blocks. Oversized single blocks
-remain intact in the logical commit plan. Protocol 5 proactively divides physical
-requests at original paragraph boundaries, with at most 24 paragraphs per request
+remain intact in the logical commit plan. Protocol 6 addresses paragraphs in each
+physical request with zero-based JSON integers, including name evidence and uses.
+The host restores durable paragraph IDs before validation and publication. Each
+request contains at most 36 original paragraphs (24 when resuming protocol 5)
 and an estimated visible-output limit of the smaller of 6,000 tokens or one quarter
 of the model output capacity. Estimates account for source length, EPUB markers
 and naming occurrences. Single oversized paragraphs are not cut internally.
@@ -129,11 +136,11 @@ saved result. The run lease prevents concurrent writers.
 Transient connection failures, timeouts and throttling receive bounded retries.
 Retry due times and request counts are durable. Protocols 1–4 retain the default
 eight total provider attempts per window, including successful fallback fragments.
-Protocol 5 instead defaults to eight failed attempts per logical window. Successful
+Protocols 5 and 6 default to eight failed attempts per logical window. Successful
 validated fragments do not spend failure credits. `--max-attempts` accepts one to
 sixteen for the selected protocol. Saved responses are replayed before dispatch.
-The protocol-five failure limit is retained when the flag is omitted on resume.
-Each protocol-five window also receives a fixed token budget before its first
+The stored failure limit is retained when the flag is omitted on resume.
+Each protocol-five or protocol-six window also receives a fixed token budget before its first
 request, based on its initial request estimate times the initial allowance, plus
 a hard call guard of `min(256, 2 * paragraphCount + initialAllowance)`. All calls,
 including successes, consume this budget. Missing usage is charged conservatively.
@@ -153,6 +160,12 @@ recovery; a connection failure with missing usage remains unknown.
 Malformed or truncated multi-paragraph output is retried as smaller paragraph
 groups, within the same window allowance. A successful sibling group is reusable.
 The runner does not request an explanation or semantic review of the failure.
+
+Native chat streams retain reported prompt, completion, reasoning and total counts
+in response evidence. When the provider total explicitly includes separate reasoning,
+the run counts it once in total output. The original completion count is available
+for providers that price visible output separately. Conflicting figures remain
+unreconciled. Historical response evidence retains its original accounting.
 
 Each remote attempt has its own reservation, response evidence and settlement.
 Incomplete usage stays unknown and consumes conservative budget; a later successful
@@ -194,7 +207,7 @@ recovery; it is not a semantic-review release or a provider-wide circuit coordin
 
 ### Explicit token budget extension
 
-For protocol 5, `book direct-recovery extend-budget` appends an explicitly
+For protocols 5 and 6, `book direct-recovery extend-budget` appends an explicitly
 authorized token grant to one pending window. It does not renew failure credits,
 the call guard, or any other window's budget. The original `generation_budget`
 record remains unchanged; status reports `baseTokenLimit`, `additionalTokens`

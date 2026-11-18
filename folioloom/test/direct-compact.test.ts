@@ -58,3 +58,19 @@ test("reference imports exclude foreign evidence and reject invalid scope combin
     [{ source: name.source, target: name.target, kind: "place", scope: "book", policy: "locked" }]);
   assert.throws(() => normalizeNamingReferences([{ source: "lens", target: "镜片", kind: "term", scope: "book" }]), /reference/u);
 });
+
+test("ordinal protocol uses local integers throughout while storage keeps original paragraph IDs", () => {
+  const paragraph2 = {...paragraph, id: "p183_7"};
+  const group = [paragraph, paragraph2];
+  const prompt = JSON.parse(buildCompactPrompt(group, [name], [], {}, [], true));
+  assert.deepEqual(prompt.paragraphs.map((r: unknown[]) => r[0]), [0, 1]);
+  const raw = JSON.stringify({paragraphs: [[0,"赫伦岛。"],[1,"赫伦岛。"]], nameUses:[["n0",1]]});
+  const result = parseCompactTranslation(raw, group, [name], true);
+  assert.equal(result.paragraphs[1]![0], paragraph2.id);
+  assert.equal(result.nameUses[0]?.paragraphId, paragraph2.id);
+  for (const id of [0, 2, "1", paragraph2.id]) {
+    assert.throws(() => parseCompactTranslation(JSON.stringify({paragraphs:[[0,"甲"],[id,"乙"]]}), group, [], true));
+  }
+  const short = Array.from({length: 40}, (_, i) => ({...paragraph, id: String(i), source:"hello"}));
+  assert.deepEqual(planDirectFragments(short, [], 37200, 36).map(g => g.length), [36,4]);
+});

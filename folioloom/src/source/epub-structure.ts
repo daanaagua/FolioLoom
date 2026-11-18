@@ -369,6 +369,13 @@ export function stripEpubStructuralMarkers(text: string): string {
   return text.replace(/⟦\/?E\d+\.\d+\.\d+⟧/gu, "");
 }
 
+/** Valid slot pairs containing only layout whitespace can be copied without translation. */
+export function isEpubStructureOnlyText(text: string): boolean {
+  const visible = stripEpubStructuralMarkers(text);
+  return visible !== text && visible.trim().length === 0
+    && epubStructuralTranslationError(text, text) === undefined;
+}
+
 /** Map an exact visible quote back to unchanged bytes; only host slot markers are invisible. */
 export function resolveEpubVisibleQuote(text: string, quote: string): string | undefined {
   if (text.includes(quote)) return quote;

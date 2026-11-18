@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { DesktopCredentialStore, type DesktopSecretBox } from "../src/desktop/desktop-credential-store.js";
 import { DesktopModelService, type DesktopProviderRegistry } from "../src/desktop/desktop-model-service.js";
+import { createDesktopProviderRegistryAdapter } from "../src/desktop/main/provider-model-adapter.js";
 import { DesktopPreferences } from "../src/desktop/desktop-preferences.js";
 
 function secretBox(): DesktopSecretBox {
@@ -266,5 +267,30 @@ test("model discovery replaces provider-thrown secret text with a safe error", a
     );
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("desktop saves a streaming text-only endpoint with the direct capability after one request", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "folioloom-direct-model-"));
+  const original = globalThis.fetch;
+  let requests = 0;
+  try {
+    globalThis.fetch = async (_url, init) => {
+      requests++;
+      assert.equal(JSON.parse(String(init?.body)).tools, undefined);
+      const reply = {choices: [{delta: {content: '{"paragraphs":[[0,"好"]]}'}, finish_reason: "stop"}]};
+      return new Response("data: " + JSON.stringify(reply) + "\n\ndata: [DONE]\n\n", {headers: {"content-type": "text/event-stream"}});
+    };
+    const preferences = new DesktopPreferences(join(directory, "preferences.json"));
+    const credentials = new DesktopCredentialStore({path: join(directory, "credentials.json"), secretBox: secretBox()});
+    const service = new DesktopModelService({ providers: createDesktopProviderRegistryAdapter(), preferences, credentials });
+    const result = await service.testAndSave({providerId: "openai-compatible", modelId: "text-only",
+      customBaseUrl: "https://fixture.invalid/v1", apiKey: "test-key"});
+    assert.equal(result.report.status, "ready");
+    assert.equal(preferences.loadState().activeModelProfile?.directOnly, true);
+    assert.equal(requests, 1);
+  } finally {
+    globalThis.fetch = original;
+    rmSync(directory, {recursive:true, force:true});
   }
 });

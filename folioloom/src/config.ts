@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { parse } from "yaml";
 
+import { configuredProviderId, providerRegistry } from "./providers/registry.js";
 import type { ProviderEffort } from "./providers/types.js";
 
 const PROVIDER_EFFORTS: readonly ProviderEffort[] = [
@@ -47,6 +48,8 @@ interface OpenCodeAuthEntry {
 
 interface LoadPilotConfigOptions {
   apiKeyOverride?: string;
+  legacyDeepSeek?: boolean;
+  openCodeAuthPath?: string;
 }
 
 class LoadedPilotModelConfig implements PilotModelConfig {
@@ -107,18 +110,21 @@ export function loadPilotConfig(
     throw new Error(`llm.providers.${provider}.timeout must be positive`);
   }
 
+  const runtimeProvider = options.legacyDeepSeek ? "deepseek" : provider;
+  const efforts = providerRegistry.get(configuredProviderId(runtimeProvider)).capabilities.efforts;
+  const defaultEffort = efforts.includes("high") ? "high" : efforts.includes("on") ? "on" : "off";
   return new LoadedPilotModelConfig(
-    provider,
+    runtimeProvider,
     requireText(providerConfig.models?.[role], `model role ${role}`),
     requireText(providerConfig.base_url, `llm.providers.${provider}.base_url`),
     timeoutSeconds * 1000,
     requireReasoningEffort(
-      providerConfig.request_options?.[role]?.reasoning_effort ?? "high",
+      providerConfig.request_options?.[role]?.reasoning_effort ?? defaultEffort,
       `request_options.${role}.reasoning_effort`,
     ),
-    options.apiKeyOverride === undefined
-      ? requireText(providerConfig.api_key, `llm.providers.${provider}.api_key`)
-      : requireText(options.apiKeyOverride, "apiKeyOverride"),
+    options.apiKeyOverride !== undefined ? requireText(options.apiKeyOverride, "apiKeyOverride")
+      : options.openCodeAuthPath ? loadOpenCodeApiKey(options.openCodeAuthPath, provider)
+      : requireText(providerConfig.api_key, `llm.providers.${provider}.api_key`),
   );
 }
 

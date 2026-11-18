@@ -42,6 +42,7 @@ import type {
   DesktopTranslationRuntime,
 } from "../desktop-runtime-plan.js";
 import { createProviderRuntime } from "../../providers/runtime.js";
+import { probeProviderCapabilities } from "../../providers/capability-probe.js";
 import { providerRegistry } from "../../providers/registry.js";
 import type { ModelProfile } from "../../providers/types.js";
 import { GlobalKnowledgeStore } from "../../knowledge/global-knowledge-store.js";
@@ -164,11 +165,25 @@ void app.whenReady().then(() => {
     credentials: credentialStore,
   });
   const runtimeResolver: DesktopRuntimeResolver = {
-    async resolve() {
+    async resolve(workflow) {
       const profile = preferences.loadState().activeModelProfile;
       if (profile === undefined) return undefined;
       const credential = credentialStore.read(profile.providerId);
       if (credential.status !== "available") return undefined;
+      if (workflow === "supervised" && profile.directOnly) {
+        const report = await probeProviderCapabilities({profile, credential: credential.credential, workflow});
+        if (report.status !== "ready") throw new Error(report.message);
+        const state = preferences.loadState();
+        const currentProfile = state.activeModelProfile;
+        const currentCredential = credentialStore.read(profile.providerId);
+        if (!currentProfile || currentProfile.providerId !== profile.providerId || currentProfile.modelId !== profile.modelId
+          || currentProfile.reasoningEffort !== profile.reasoningEffort || currentProfile.customBaseUrl !== profile.customBaseUrl
+          || currentCredential.status !== "available" || currentCredential.credential !== credential.credential) return undefined;
+        if (currentProfile.directOnly) {
+          const { directOnly: _tested, ...testedProfile } = currentProfile;
+          preferences.saveState({ ...state, activeModelProfile: testedProfile });
+        }
+      }
       const createRuntime = (candidate: ModelProfile): DesktopTranslationRuntime => {
         const resolved = providerRegistry.resolve(candidate);
         const runtime = createProviderRuntime(resolved.profile, credential.credential);

@@ -556,7 +556,7 @@ export class DesktopFullBookService {
     task.taskContext = request.taskContext;
     try {
       const beforeVersion = project.sourceVersion;
-      const plan = runtimePlan(mode, await this.#runtime.resolve());
+      const plan = runtimePlan(mode, await this.#runtime.resolve(workflow));
       task.controller.signal.throwIfAborted();
       const afterVersion = SourceLedger.open(project.manifestPath).sourceVersion;
       if (afterVersion !== beforeVersion) {
@@ -643,7 +643,7 @@ export class DesktopFullBookService {
     task.workflow = metadata.workflow ?? "supervised";
     task.taskContext = metadata.taskContext;
     try {
-      const plan = runtimePlan(metadata.mode, await this.#runtime.resolve());
+      const plan = runtimePlan(metadata.mode, await this.#runtime.resolve(task.workflow));
       task.controller.signal.throwIfAborted();
       if (metadata.runtimeFingerprint
         !== serializeDesktopRuntimeFingerprint(plan.fingerprint)

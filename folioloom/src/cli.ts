@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { loadNamingReferences } from "./fullbook/direct-compact.js";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -7,8 +7,8 @@ import { pathToFileURL } from "node:url";
 
 import { summarizeSupervision, type SupervisionMode } from "./domain/supervision.js";
 import {
-  createDeepSeekModel,
-  createDeepSeekStreamFn,
+  createConfiguredModel,
+  createConfiguredStreamFn,
   PiRuntime,
 } from "./agents/pi-runtime.js";
 import {
@@ -18,7 +18,6 @@ import {
 import { RecoveryAgent } from "./agents/recovery-agent.js";
 import { createExternalWorkerRuntime, loadWorkerProfile, workerRunMetadata } from "./agents/external-worker.js";
 import {
-  loadOpenCodeApiKey,
   loadPilotConfig,
   withReasoningEffort,
   type PilotModelConfig,
@@ -51,7 +50,7 @@ import {
 import { planBookWindows, type WindowPlanOptions } from "./fullbook/window-planner.js";
 import { preflightPilot, runPilot } from "./pilot-runner.js";
 import { BudgetLedger } from "./kernel/budget.js";
-import { providerRegistry, toInternalThinking } from "./providers/registry.js";
+import { configuredProviderId, providerRegistry, toInternalThinking } from "./providers/registry.js";
 import type { ProviderEffort } from "./providers/types.js";
 import { projectRecoveryRule, isIncidentCode } from "./recovery/registry.js";
 import {
@@ -211,8 +210,8 @@ type RuntimeAwareBookRunOptions = LosslessBookRunOptions & {
 };
 
 export interface CliRuntimeDependencies {
-  createModel: typeof createDeepSeekModel;
-  createStreamFn: typeof createDeepSeekStreamFn;
+  createModel: typeof createConfiguredModel;
+  createStreamFn: typeof createConfiguredStreamFn;
   createCodexRuntime?: (
     options: CodexExecRuntimeOptions,
   ) => ReturnType<typeof createCodexExecRuntime>;
@@ -1181,13 +1180,10 @@ function requireOption(options: CliOptions, name: keyof CliOptions): string {
   return value;
 }
 
-function loadRuntimeConfig(options: CliOptions) {
-  const baseConfig = loadPilotConfig(requireOption(options, "config"), "draft");
-  return options.openCodeAuth === undefined
-    ? baseConfig
-    : loadPilotConfig(requireOption(options, "config"), "draft", {
-      apiKeyOverride: loadOpenCodeApiKey(options.openCodeAuth, baseConfig.provider),
-    });
+function loadRuntimeConfig(options: CliOptions, legacyDeepSeek = false) {
+  return loadPilotConfig(requireOption(options, "config"), "draft", {
+    legacyDeepSeek, openCodeAuthPath: options.openCodeAuth,
+  });
 }
 
 /**
@@ -1211,13 +1207,18 @@ export function buildTranslationRuntimeSet(
       : toInternalThinking(candidate.reasoningEffort as ProviderEffort),
   });
   const qualityConfig = withReasoningEffort(config, config.reasoningEffort);
-  const supportedEfforts =
-    providerRegistry.get("deepseek").capabilities.efforts;
+  const provider = providerRegistry.get(configuredProviderId(config.provider));
+  const supportedEfforts = provider.capabilities.efforts;
+  // Some routes encode effort in the model ID and accept no effort parameter.
+  if (!supportedEfforts.length) {
+    const primary = makeRuntime(qualityConfig);
+    return { mode, primary, escalation: primary, variants: [primary] };
+  }
   if (!supportedEfforts.includes(
     qualityConfig.reasoningEffort as ProviderEffort,
   )) {
     throw new TypeError(
-      `deepseek does not support reasoning effort: ${qualityConfig.reasoningEffort}`,
+      `${provider.id} does not support reasoning effort: ${qualityConfig.reasoningEffort}`,
     );
   }
   const variantsByEffort = new Map(
@@ -1227,7 +1228,7 @@ export function buildTranslationRuntimeSet(
     ]),
   );
   const primaryEffort = mode === "fast"
-    ? "off"
+    ? supportedEfforts[0]!
     : qualityConfig.reasoningEffort as ProviderEffort;
   const primary = variantsByEffort.get(primaryEffort);
   const escalation = variantsByEffort.get(
@@ -1288,7 +1289,7 @@ export async function main(
     validateOmissionReviewPlan(plan);
     if (buildOmissionReviewPlan(currentInput(), plan.options).planHash !== plan.planHash) throw new Error("stale review plan: source or translation changed");
     const runtime = buildTranslationRuntimeSet(loadRuntimeConfig(options), "quality", {
-      createModel: dependencyOverrides.createModel ?? createDeepSeekModel, createStreamFn: dependencyOverrides.createStreamFn ?? createDeepSeekStreamFn,
+      createModel: dependencyOverrides.createModel ?? createConfiguredModel, createStreamFn: dependencyOverrides.createStreamFn ?? createConfiguredStreamFn,
     }).primary;
     const result = await runOmissionReview({ plan, currentInput, model: runtime.model, streamFn: runtime.streamFn,
       thinkingLevel: runtime.thinkingLevel, outputDirectory: requireOption(options, "output"),
@@ -1538,8 +1539,8 @@ export async function main(
         && rule.maxAttempts === 1
         && options.config !== undefined) {
         const recoveryRuntime: CliRuntimeDependencies = {
-          createModel: dependencyOverrides.createModel ?? createDeepSeekModel,
-          createStreamFn: dependencyOverrides.createStreamFn ?? createDeepSeekStreamFn,
+          createModel: dependencyOverrides.createModel ?? createConfiguredModel,
+          createStreamFn: dependencyOverrides.createStreamFn ?? createConfiguredStreamFn,
         };
         const config = loadRuntimeConfig(options);
         planner = new RecoveryAgent(new PiRuntime(), {
@@ -1613,8 +1614,8 @@ export async function main(
   }
 
   const runtime: CliRuntimeDependencies = {
-    createModel: dependencyOverrides.createModel ?? createDeepSeekModel,
-    createStreamFn: dependencyOverrides.createStreamFn ?? createDeepSeekStreamFn,
+    createModel: dependencyOverrides.createModel ?? createConfiguredModel,
+    createStreamFn: dependencyOverrides.createStreamFn ?? createConfiguredStreamFn,
   };
   if (options.command === "book-run") {
     const selectionStore = new LosslessBookStore(requireOption(options, "store"));
@@ -1680,6 +1681,18 @@ export async function main(
       : { metadata: executionBackendMetadata };
     const externalProfile = options.worker === "external" ? loadWorkerProfile(requireOption(options, "workerProfile")) : undefined;
     const runMetadata = externalProfile === undefined ? codexPolicy.metadata : workerRunMetadata(codexPolicy.metadata, externalProfile, selectedRun !== undefined);
+    const savedNative = selectedRun?.metadata as {
+      createdBy?: string;
+      cliEndpoint?: { provider: string; urlHash: string };
+      workflow?: { version?: string };
+      translationRuntime?: { primary?: { provider?: string } };
+    } | undefined;
+    // Older CLI aliases used the DeepSeek wire adapter. Keep its identity when resuming them.
+    const legacyDeepSeek = savedNative?.cliEndpoint === undefined && (
+      (savedNative?.workflow?.version !== "direct-translation-6"
+        && savedNative?.translationRuntime?.primary?.provider === "folioloom-deepseek")
+      || (workflow === "supervised" && savedNative?.createdBy === "book-cli")
+    );
     const runtimeSet = options.worker === "codex"
       ? buildCodexTranslationRuntimeSet({
         modelId: requireOption(options, "codexModel"),
@@ -1703,10 +1716,16 @@ export async function main(
           return {mode: "quality" as const, primary: variant, escalation: variant, variants: validateRuntimeVariants([variant])};
         })()
       : buildTranslationRuntimeSet(
-        loadRuntimeConfig(options),
+        loadRuntimeConfig(options, legacyDeepSeek),
         options.runMode ?? "quality",
         runtime,
       );
+    const model = runtimeSet.primary.model;
+    const cliEndpoint = { provider: model.provider, urlHash: createHash("sha256").update(model.baseUrl ?? "").digest("hex") };
+    if (savedNative?.cliEndpoint && (savedNative.cliEndpoint.provider !== cliEndpoint.provider
+      || savedNative.cliEndpoint.urlHash !== cliEndpoint.urlHash)) {
+      throw new Error("translation runtime endpoint mismatch; resume requires the original provider");
+    }
     const bookRunner = dependencyOverrides.runBook
       ?? ((runOptions: RuntimeAwareBookRunOptions) => runBook(runOptions));
     const runId = selectedRunId ?? randomUUID();
@@ -1733,7 +1752,7 @@ export async function main(
               runId,
               protocolVersion: LOSSLESS_BOOK_PROTOCOL_VERSION,
               modelId: runtimeSet.primary.model.id,
-              metadata: runMetadata,
+              metadata: workflow === "supervised" && options.worker === undefined ? { ...runMetadata as object, cliEndpoint } : runMetadata,
             }
           : {
               runId,

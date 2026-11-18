@@ -1,3 +1,4 @@
+import { ChatUsageReceipt } from "./chat-usage.js";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, OpenAICompletionsCompat, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
@@ -98,7 +99,8 @@ export function createProviderRuntime(
   const streamFn: StreamFn = (streamModel, context, streamOptions) => {
     ensureProviderNetwork();
     const output = createAssistantMessageEventStream();
-    const scope: { failure?: ProviderNetworkError; tlsCompatibility: ProviderTlsCompatibility } = { tlsCompatibility };
+    const chatUsage = streamModel.api === "openai-completions" ? new ChatUsageReceipt() : undefined;
+    const scope: { failure?: ProviderNetworkError; chatUsage?: ChatUsageReceipt; tlsCompatibility: ProviderTlsCompatibility } = { tlsCompatibility, chatUsage };
     void withProviderNetwork(scope, async () => {
       let partial: AssistantMessage | undefined;
       try {
@@ -109,6 +111,8 @@ export function createProviderRuntime(
         });
         for await (const event of events) {
           if ("partial" in event) partial = event.partial;
+          const terminal = event.type === "done" ? event.message : event.type === "error" ? event.error : undefined;
+          if (terminal && chatUsage) terminal.usage = chatUsage.normalize(terminal.usage);
           if (event.type === "error" && scope.failure) {
             output.push({ ...event, error: { ...event.error, errorMessage: scope.failure.message } });
           } else output.push(event);

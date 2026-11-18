@@ -9,6 +9,7 @@ import { RunLease } from "../kernel/run-lease.js";
 import { createKnowledgeSnapshot } from "../knowledge/snapshot.js";
 import { canonicalJson } from "../knowledge/knowledge-store.js";
 import { SourceLedger } from "../source/source-ledger.js";
+import { isEpubStructureOnlyText } from "../source/epub-structure.js";
 import { LosslessBookStore } from "../storage/lossless-book-store.js";
 import type { LosslessBookRunOptions, LosslessBookRunResult } from "./book-runner.js";
 import { BookContext } from "./book-context.js";
@@ -20,7 +21,7 @@ import { emptyRevalidationDrainReport } from "./revalidation-executor.js";
 import { DirectNameWave } from "./direct-name-wave.js";
 import { preflightProviderStream } from "../providers/preflight.js";
 import { directAttemptLimit, directBaseAttemptLimit, directTokenBudget } from "./direct-recovery.js";
-import { DIRECT_COMPACT_VERSION, DIRECT_COMPACT_SYSTEM_PROMPT, buildCompactPrompt, parseCompactTranslation,
+import { DIRECT_ORDINAL_VERSION, DIRECT_ORDINAL_SYSTEM_PROMPT, DIRECT_COMPACT_VERSION, DIRECT_COMPACT_SYSTEM_PROMPT, buildCompactPrompt, parseCompactTranslation,
   planDirectFragments, directGenerationUsage, normalizeNamingReferences } from "./direct-compact.js";
 import { DIRECT_REVISION_SYSTEM_PROMPT, parseRevisionTranslation, planNameRevisionWave, versionedName,
   type RevisionTranslation, type RevisionWindow, type NameRevisionPlan } from "./direct-name-revisions.js";
@@ -49,7 +50,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
   if (options.supervisorMode === "bounded" || options.chapterReviewMode === "bounded" || options.planningMode === "source")
     throw new Error("direct workflow cannot enable model supervision or chapter review");
   const maxConcurrency = positive(options.maxConcurrency ?? 2, "maxConcurrency");
-  if (options.directProtocolVersion !== undefined && ![DIRECT_REVISION_VERSION, DIRECT_COMPACT_VERSION].includes(options.directProtocolVersion))
+  if (options.directProtocolVersion !== undefined && ![DIRECT_REVISION_VERSION, DIRECT_COMPACT_VERSION, DIRECT_ORDINAL_VERSION].includes(options.directProtocolVersion))
     throw new Error("unsupported direct protocol selection");
   let maxAttempts = directBaseAttemptLimit([], options.maxAttempts);
   const limit = options.maxWindows ?? Number.MAX_SAFE_INTEGER;
@@ -67,17 +68,22 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
     const db = store;
     const existing = db.listTranslationRuns().find(r => r.runId === runId);
     const recordedVersion = (existing?.metadata as any)?.workflow?.version;
-    const compact = existing ? recordedVersion === DIRECT_COMPACT_VERSION : options.directProtocolVersion !== DIRECT_REVISION_VERSION;
-    if (existing && options.directProtocolVersion && options.directProtocolVersion !== recordedVersion) throw new Error("direct protocol version mismatch");
-    const revisioned = compact || !existing || recordedVersion === DIRECT_REVISION_VERSION;
-    const typed = revisioned || recordedVersion === DIRECT_TYPED_VERSION;
-    const learning = typed || recordedVersion === DIRECT_MEMORY_VERSION;
-    if (existing && ![DIRECT_TRANSLATION_VERSION, DIRECT_MEMORY_VERSION, DIRECT_TYPED_VERSION, DIRECT_REVISION_VERSION, DIRECT_COMPACT_VERSION].includes(recordedVersion))
-      throw new Error("unsupported direct workflow version");
-    const version = compact ? DIRECT_COMPACT_VERSION : revisioned ? DIRECT_REVISION_VERSION : typed ? DIRECT_TYPED_VERSION : learning ? DIRECT_MEMORY_VERSION : DIRECT_TRANSLATION_VERSION;
-    const systemPrompt = compact ? DIRECT_COMPACT_SYSTEM_PROMPT : revisioned ? DIRECT_REVISION_SYSTEM_PROMPT : typed ? DIRECT_TYPED_SYSTEM_PROMPT : learning ? DIRECT_MEMORY_SYSTEM_PROMPT : DIRECT_SYSTEM_PROMPT;
+    const version = existing ? recordedVersion : options.directProtocolVersion ?? DIRECT_ORDINAL_VERSION;
+    if (existing && options.directProtocolVersion && options.directProtocolVersion !== recordedVersion)
+      throw new Error("direct protocol version mismatch");
+    const systemPrompt = new Map([
+      [DIRECT_TRANSLATION_VERSION, DIRECT_SYSTEM_PROMPT], [DIRECT_MEMORY_VERSION, DIRECT_MEMORY_SYSTEM_PROMPT],
+      [DIRECT_TYPED_VERSION, DIRECT_TYPED_SYSTEM_PROMPT], [DIRECT_REVISION_VERSION, DIRECT_REVISION_SYSTEM_PROMPT],
+      [DIRECT_COMPACT_VERSION, DIRECT_COMPACT_SYSTEM_PROMPT], [DIRECT_ORDINAL_VERSION, DIRECT_ORDINAL_SYSTEM_PROMPT],
+    ]).get(version);
+    if (!systemPrompt) throw new Error("unsupported direct workflow version");
+    const ordinalIds = version === DIRECT_ORDINAL_VERSION;
+    const compact = ordinalIds || version === DIRECT_COMPACT_VERSION;
+    const revisioned = compact || version === DIRECT_REVISION_VERSION;
+    const typed = revisioned || version === DIRECT_TYPED_VERSION;
+    const learning = typed || version === DIRECT_MEMORY_VERSION;
     const references = normalizeNamingReferences(options.namingReferences ?? []);
-    if (!compact && references.length) throw new Error("naming references require direct protocol five");
+    if (!compact && references.length) throw new Error("naming references require direct protocol five or later");
     const blocks = context.losslessBlocks;
     const maxSourceTokens = options.windowOptions?.maxSourceTokens ?? 4_800;
     const windows = planBookWindows(blocks, { ...options.windowOptions,
@@ -93,7 +99,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       throw new Error("glossary source version mismatch");
     const identity = { version, promptHash: directHash(systemPrompt), source: context.sourceLedger.sourceVersion,
       plan: windows, candidates, names: userNames, style: options.styleState ?? null,
-      ...(compact ? { namingReferences: references, outputPlanning: "paragraph-cost-1", recovery: "failure-credit-1" } : {}),
+      ...(compact ? { namingReferences: references, outputPlanning: ordinalIds ? "paragraph-cost-36" : "paragraph-cost-1", recovery: "failure-credit-1" } : {}),
       model: { id: modelId, provider: runtime.model.provider, api: runtime.model.api, baseUrl: runtime.model.baseUrl,
         contextWindow: runtime.model.contextWindow, maxTokens: runtime.model.maxTokens,
         effort: runtime.effort ?? null, thinkingLevel: runtime.thinkingLevel ?? "high" },
@@ -176,11 +182,11 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       const first = allParagraphs.findIndex(p => p.id === paragraphs[0]?.id);
       const last = allParagraphs.findIndex(p => p.id === paragraphs.at(-1)?.id);
       const neighbors = [allParagraphs[first - 1]?.source.slice(-600), allParagraphs[last + 1]?.source.slice(0, 600)].filter((s): s is string => !!s);
-      const prompt = compact ? buildCompactPrompt(paragraphs, sharedNames, neighbors, options.styleState, references)
+      const prompt = compact ? buildCompactPrompt(paragraphs, sharedNames, neighbors, options.styleState, references, ordinalIds)
         : buildDirectPrompt({ paragraphs, candidates, names: sharedNames, neighbors, seed, style: options.styleState, typed, revisioned });
       const key = directHash(typed ? [identityHash, windowId, paragraphs.map(p => p.id), sharedNames, seed, repair] : [identityHash, windowId, paragraphs.map(p => p.id), sharedNames, seed]);
       const parse = (text: string) => {
-        if (compact) return parseCompactTranslation(text, paragraphs, sharedNames);
+        if (compact) return parseCompactTranslation(text, paragraphs, sharedNames, ordinalIds);
         if (revisioned) return parseRevisionTranslation(text, paragraphs, sharedNames);
         const result = parseDirectResponse(text, paragraphs, seed ? candidates : [], typed ? "typed" : learning);
         if (learning && (!typed || repair)) assertDirectNamesCompatible(result.names, sharedNames);
@@ -224,12 +230,24 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       }
       if (records.some(r => r.kind === "split" && r.key === key)) return split();
       if (compact) {
-        const planned = planDirectFragments(paragraphs, [...sharedNames, ...relevantDirectNames(references, paragraphs)], runtime.model.maxTokens);
+        const planned = planDirectFragments(paragraphs, [...sharedNames, ...relevantDirectNames(references, paragraphs)], runtime.model.maxTokens, ordinalIds ? 36 : 24);
         if (planned.length > 1) {
           if (!records.some(r => r.id === `fragment-plan:${key}`)) append({ id: `fragment-plan:${key}`, kind: "fragment_plan", windowId, key, at: Date.now(),
             payload: { paragraphIds: paragraphs.map(p => p.id), fragments: planned.map(p => p.map(q => q.id)) } });
           return split(planned[0]!.length, true);
         }
+      }
+      // Replay original responses and saved fragment plans before deriving a smaller
+      // provider request. Paragraph IDs and source coordinates remain unchanged.
+      const prose = paragraphs.filter(p => !isEpubStructureOnlyText(p.source));
+      if (prose.length !== paragraphs.length) {
+        const generated = prose.length ? await execute(windowId, prose, seed, depth, sharedNames, repair) : undefined;
+        const translated = new Map(generated?.paragraphs ?? []);
+        const restored = parseDirectResponse(JSON.stringify({ paragraphs: paragraphs.map(p =>
+          [p.id, isEpubStructureOnlyText(p.source) ? p.source : translated.get(p.id)]) }), paragraphs, []);
+        return { ...restored, names: generated?.names ?? [], ...(revisioned ? {
+          nameUses: generated?.nameUses ?? [], nameChanges: generated?.nameChanges ?? [], namingIssues: generated?.namingIssues ?? [],
+        } : {}) };
       }
       if (predictedTokens > runtime.model.contextWindow) {
         if (paragraphs.length > 1 && depth < 12) return split();

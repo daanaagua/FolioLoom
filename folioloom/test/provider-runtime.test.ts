@@ -3,9 +3,11 @@ import test from "node:test";
 import type { Model } from "@earendil-works/pi-ai";
 
 import {
+  createConfiguredModel,
   createDeepSeekModel,
   createDeepSeekStreamFn,
 } from "../src/agents/pi-runtime.js";
+import { ChatUsageReceipt, providerUsageReconciled } from "../src/providers/chat-usage.js";
 import { createProviderRuntime } from "../src/providers/runtime.js";
 
 test("DeepSeek generation ceilings use the provider's documented token field", async () => {
@@ -135,5 +137,52 @@ test("DeepSeek canonical and compatibility IDs reach the Pi wire unchanged", asy
     assert.equal(captured?.model, modelId);
     assert.equal(captured?.reasoning_effort, "high");
     assert.deepEqual(captured?.thinking, {type: "enabled"});
+  }
+});
+
+test("chat usage retains provider counts and reconciles both reasoning conventions", async () => {
+  const original = globalThis.fetch;
+  const runtime = createProviderRuntime({ providerId: "openai-compatible", customBaseUrl: "https://fixture.invalid/v1", modelId: "route-high" }, "fixture");
+  try {
+    // The smaller reasoning count also fits inside completion, so only the wire total can distinguish it.
+    for (const [total, reasoning, output] of [[200, 20, 100], [180, 20, 80], [600, 420, 500]]) {
+      const usage = { prompt_tokens: 100, completion_tokens: 80, total_tokens: total, completion_tokens_details: { reasoning_tokens: reasoning } };
+      const chunk = { choices: [{ delta: { content: "ok" }, finish_reason: "stop" }], usage };
+      globalThis.fetch = async () => new Response("data: " + JSON.stringify(chunk) + "\n\ndata: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+      const message = await (await runtime.streamFn(runtime.model, { messages: [] })).result();
+      assert.equal(message.usage.output, output);
+      assert.equal(message.usage.totalTokens, total);
+      assert.equal((message.usage as any).providerUsage.completion_tokens, 80);
+    }
+  } finally { globalThis.fetch = original; }
+});
+
+test("CLI model factories honor Responses and named chat-compatible routes", () => {
+  const config = {provider: "openai", model: "fixture", baseUrl: "https://fixture.invalid/v1",
+    timeoutMs: 1000, reasoningEffort: "high", apiKeyForRuntime: () => "fixture", toJSON: () => ({})};
+  assert.equal(createConfiguredModel(config).api, "openai-responses");
+  const model = createConfiguredModel({...config, provider: "relay"});
+  assert.equal(model.provider, "folioloom-openai-compatible");
+  assert.equal(model.baseUrl, config.baseUrl);
+  assert.equal(model.api, "openai-completions");
+});
+
+test("fragmented SSE preserves cached input and flags contradictory or missing counters", async () => {
+  const base = {input: 70, cacheRead: 30, cacheWrite: 0, output: 80, reasoning: 20, totalTokens: 180,
+    cost: {input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0}};
+  for (const [total, expected] of [[200, true], [201, false], [undefined, false]] as const) {
+    const receipt = new ChatUsageReceipt();
+    const chunk = {choices: [{usage: {prompt_tokens: 100, completion_tokens: 80, total_tokens: total,
+      prompt_tokens_details: {cached_tokens: 30}, completion_tokens_details:{reasoning_tokens:20}}}]};
+    const bytes = new TextEncoder().encode("data: " + JSON.stringify(chunk) + "\r\n\ndata: [DONE]\n\n");
+    const original = new Response(new ReadableStream({start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    }}));
+    assert.deepEqual(new Uint8Array(await receipt.observeResponse(original).arrayBuffer()), bytes);
+    const normalized = receipt.normalize(base);
+    assert.equal(providerUsageReconciled(normalized), expected);
+    assert.equal(normalized.cacheRead, 30);
+    if (expected) assert.equal(normalized.totalTokens, total);
   }
 });

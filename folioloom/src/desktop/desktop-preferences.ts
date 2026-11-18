@@ -9,6 +9,7 @@ const PREFERENCES_SCHEMA = "folioloom-desktop-preferences-2";
 const LEGACY_PREFERENCES_SCHEMA = "folioloom-desktop-preferences-1";
 
 export interface DesktopModelPreference {
+  directOnly?: true;
   providerId: ProviderId;
   modelId: string;
   reasoningEffort?: ProviderEffort;
@@ -114,6 +115,7 @@ function modelPreference(value: unknown): DesktopModelPreference | undefined {
     return undefined;
   }
   return {
+    ...(candidate?.directOnly === true ? { directOnly: true as const } : {}),
     providerId: providerId as ProviderId,
     modelId,
     ...(reasoningEffort === undefined ? {} : { reasoningEffort: reasoningEffort as ProviderEffort }),

@@ -84,10 +84,10 @@ export function createDesktopProviderRegistryAdapter(
         ...(profile.reasoningEffort === undefined ? {} : { reasoningEffort: profile.reasoningEffort }),
         ...(profile.customBaseUrl === undefined ? {} : { customBaseUrl: profile.customBaseUrl }),
       });
-      const report = await probeProviderCapabilities({ profile: resolved, credential, registry });
+      const report = await probeProviderCapabilities({ profile: resolved, credential, registry, workflow: "direct" });
       return {
         status: report.status,
-        ...(report.code === undefined ? {} : { code: report.code }),
+        ...(report.status === "ready" ? { code: "DIRECT_READY" } : report.code ? { code: report.code } : {}),
         message: report.message,
         retryable: retryableReport(report.code, report.status),
       };

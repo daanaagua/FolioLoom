@@ -29,6 +29,18 @@ test("EPUB slot changes are structural errors, not semantic review work", () => 
   assert.throws(() => parseDirectResponse(JSON.stringify({ paragraphs: [["p0_0", "米拉"]] }), source, []), /DIRECT_OUTPUT/u);
 });
 
+test("an EPUB paragraph containing only structural whitespace is preserved exactly", () => {
+  const layout = "⟦E0.0.0⟧\n    ⟦/E0.0.0⟧⟦E0.0.1⟧\n  ⟦/E0.0.1⟧";
+  const source = directParagraphs([{ id: "b1", globalIndex: 0, sourceText: `${layout}\n\nMira waited.` }]);
+  const result = parseDirectResponse(JSON.stringify({ paragraphs: [["p0_0", layout], ["p0_1", "米拉等候着。"]] }), source, []);
+  assert.deepEqual(result.paragraphs, [["p0_0", layout], ["p0_1", "米拉等候着。"]]);
+  for (const invalid of ["", layout.replace("    ", " "), layout.replace("\n    ", "说明"), layout.replace("E0.0.1", "E9.0.1")]) {
+    assert.throws(() => parseDirectResponse(JSON.stringify({ paragraphs: [["p0_0", invalid], ["p0_1", "米拉等候着。"]] }), source, []), /DIRECT_OUTPUT/u);
+  }
+  const prose = directParagraphs([{ id: "b2", globalIndex: 1, sourceText: "⟦E1.0.0⟧Mira waited.⟦/E1.0.0⟧" }]);
+  assert.throws(() => parseDirectResponse(JSON.stringify({ paragraphs: [["p1_0", "⟦E1.0.0⟧ ⟦/E1.0.0⟧"]] }), prose, []), /DIRECT_OUTPUT/u);
+});
+
 test("direct prompt asks for translation and optional short names, without model planning or review", () => {
   const payload = JSON.parse(buildDirectPrompt({ paragraphs, candidates, names: [], neighbors: ["Before."], seed: true }));
   assert.equal(payload.paragraphs.length, 2);

@@ -14,6 +14,7 @@ import type {
 } from "../report.js";
 import {
   analyzeEpubXhtml,
+  isEpubStructureOnlyText,
   rewriteEpubXhtml,
   stripEpubStructuralMarkers,
   type EpubXhtmlAnalysis,
@@ -150,7 +151,8 @@ function spinePaths(opfText: string, opfPath: string): string[] {
 function paragraphUnits(text: string, preserveEdgeWhitespace = false): string[] {
   return (preserveEdgeWhitespace ? text : text.trim())
     .split(/(?:\r?\n)[\t ]*(?:\r?\n)+/u)
-    .filter((paragraph) => stripEpubStructuralMarkers(paragraph).trim().length > 0);
+    // Marker-only layout paragraphs still occupy XHTML slots in the template.
+    .filter((paragraph) => paragraph.trim().length > 0);
 }
 
 function translatedStructuralBlocks(
@@ -170,11 +172,16 @@ function translatedStructuralBlocks(
           `EPUB_STRUCTURAL_SLOT_MISMATCH: block ${translation.blockId} has source paragraphs=${sources.length}, target paragraphs=${targets.length}`,
         );
       }
-      return sources.map((source, index) => ({
-        source,
-        target: targets[index] ?? "",
-        blockId: translation.blockId,
-      }));
+      return sources.map((source, index) => {
+        const target = targets[index] ?? "";
+        const validContent = isEpubStructureOnlyText(source.trim())
+          ? target === source.trim()
+          : stripEpubStructuralMarkers(target).trim().length > 0;
+        if (!validContent) {
+          throw new Error(`EPUB_STRUCTURAL_SLOT_MISMATCH: block ${translation.blockId} has altered layout or empty translated text`);
+        }
+        return { source, target, blockId: translation.blockId };
+      });
     });
   const targetBlocks: string[] = [];
   let unitIndex = 0;

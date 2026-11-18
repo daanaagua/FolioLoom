@@ -24,7 +24,7 @@ test("preplanned fragments and one failed response finish beyond the old total-c
     if (++calls === 1) return fauxAssistantMessage("{", { stopReason: "length" });
     return fauxAssistantMessage(JSON.stringify({ paragraphs: p.paragraphs.map(([id]: [string]) => [id, "平静的话语留在这里。"]), names: [], nameUses: [] }));
   }));
-  const options = { workflow: "direct" as const, manifestPath: imported.manifestPath, storePath: join(root, "book.db"),
+  const options = { directProtocolVersion: "direct-translation-5" as const, workflow: "direct" as const, manifestPath: imported.manifestPath, storePath: join(root, "book.db"),
     runMeta: { runId: "compact", protocolVersion: "test" }, model: faux.getModel(), streamFn: faux.provider.streamSimple.bind(faux.provider),
     windowOptions: { maxBlocks: 100, maxSourceTokens: 10000, targetSourceTokens: 10000 }, maxConcurrency: 1, maxAttempts: 2, schedulerMode: "active" as const };
   const result = await runBook(options);
@@ -98,7 +98,7 @@ test("a crash before fragment acceptance replays the durable response without sp
     return append.apply(this, args);
   });
   await assert.rejects(() => runBook(f.options), /acceptance crash/u); assert.equal(calls, 1); crash.mock.restore();
-  const result = await runBook(f.options); assert.equal(result.outcome, "completed"); assert.equal(calls, 3);
+  const result = await runBook(f.options); assert.equal(result.outcome, "completed"); assert.equal(calls, 2);
   await assert.rejects(() => runBook({ ...f.options, namingReferences: [{ source: "quiet", target: "安静" }] }), /identity mismatch/u);
-  assert.equal(calls, 3);
+  assert.equal(calls, 2);
 });

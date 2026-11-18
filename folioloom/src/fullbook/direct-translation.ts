@@ -3,7 +3,7 @@ import type { LosslessBlock } from "../source/types.js";
 import type { SourceLanguageProfile } from "../language/types.js";
 import { semanticParagraphSpans } from "../text/paragraph-spans.js";
 import { hasSemanticText, hasInvalidUnicodeScalar, hasProhibitedFormatControl } from "../text/semantic-text.js";
-import { epubStructuralTranslationError, stripEpubStructuralMarkers } from "../source/epub-structure.js";
+import { epubStructuralTranslationError, isEpubStructureOnlyText, stripEpubStructuralMarkers } from "../source/epub-structure.js";
 
 export const DIRECT_TRANSLATION_VERSION = "direct-translation-1";
 export const DIRECT_MEMORY_VERSION = "direct-translation-2";
@@ -118,7 +118,10 @@ export function parseDirectResponse(text: string, paragraphs: readonly DirectPar
     if (!Array.isArray(row) || row.length !== 2 || row[0] !== p.id || typeof row[1] !== "string")
       throw new DirectOutputError(`expected paragraph ${p.id} in source order`);
     const target = row[1].trim();
-    if (!hasSemanticText(stripEpubStructuralMarkers(target)) || semanticParagraphSpans(target).length !== 1
+    const validContent = isEpubStructureOnlyText(p.source)
+      ? target === p.source
+      : hasSemanticText(stripEpubStructuralMarkers(target));
+    if (!validContent || semanticParagraphSpans(target).length !== 1
       || hasInvalidUnicodeScalar(target) || hasProhibitedFormatControl(target) || target.includes("\uFFFD"))
       throw new DirectOutputError(`invalid paragraph ${p.id}`);
     const slotError = epubStructuralTranslationError(p.source, target);

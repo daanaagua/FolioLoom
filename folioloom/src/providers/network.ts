@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import http from "node:http";
 import { EnvHttpProxyAgent } from "undici";
+import type { ChatUsageReceipt } from "./chat-usage.js";
 import type { ProviderProbeErrorCode } from "./types.js";
 
 const TLS_CODES = new Set([
@@ -47,7 +48,7 @@ export function providerNetworkError(error: unknown, phase?: "before-response-he
 let initialized = false;
 let installedFetch: typeof fetch | undefined;
 export type ProviderTlsCompatibility = "default" | "classical";
-interface NetworkScope { failure?: ProviderNetworkError; tlsCompatibility?: ProviderTlsCompatibility }
+interface NetworkScope { chatUsage?: ChatUsageReceipt; failure?: ProviderNetworkError; tlsCompatibility?: ProviderTlsCompatibility }
 const scopes = new AsyncLocalStorage<NetworkScope>();
 let proxySnapshot: Record<string, string> = {};
 let classicalDispatcher: EnvHttpProxyAgent | undefined;
@@ -104,7 +105,8 @@ export function ensureProviderNetwork(): void {
       const scope = scopes.getStore();
       try {
         const request = scope?.tlsCompatibility === "classical" ? { ...init, dispatcher: compatibleDispatcher() } : init;
-        return await underlyingFetch(input, request);
+        const response = await underlyingFetch(input, request);
+        return scope?.chatUsage ? scope.chatUsage.observeResponse(response) : response;
       }
       catch (error) {
         const failure = scope && providerNetworkError(error, "before-response-headers");

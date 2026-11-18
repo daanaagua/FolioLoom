@@ -26,6 +26,7 @@ const READY_TOKEN = "FOLIOLOOM_READY";
 const PROBE_TOOL_NAME = "return_probe_token";
 
 export interface ProviderCapabilityProbeRequest {
+  workflow?: "direct" | "supervised";
   profile: ModelProfile;
   credential: SecretCredential;
   registry?: ProviderRegistry;
@@ -232,6 +233,7 @@ function consumeResponsesEvent(value: unknown, result: {
   }
   if (type === "response.completed") {
     const response = asRecord(event.response);
+    if (response?.status === "completed") result.finishReason = "stop";
     if (response?.status === "incomplete" && asRecord(response.incomplete_details)?.reason === "max_output_tokens") {
       result.finishReason = "length";
     }
@@ -499,6 +501,17 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
   const isResponses = policy.apiFamily === "openai-responses";
   const effort = resolved.profile.reasoningEffort;
   const initialOutputTokens = policy.initialProbeTokens(effort);
+  const direct = request.workflow === "direct";
+  const firstBody = (outputTokens: number) => {
+    const body = isResponses ? firstResponsesRequest(resolved, policy, outputTokens) : firstChatRequest(resolved, policy, outputTokens);
+    if (direct) {
+      delete body.tools;
+      const prompt = 'Return only this JSON object: {"paragraphs":[[0,"好"]]}';
+      if (isResponses) body.input = [{ role: "user", content: prompt }];
+      else body.messages = [{ role: "user", content: prompt }];
+    }
+    return body;
+  };
   const firstAttempt = async (outputTokens: number): Promise<StreamResult> => {
     if (isResponses) {
       const collector = {
@@ -510,7 +523,7 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
       const result: StreamResult = { text: "", reasoning: "", toolCalls: [] };
       await postStream(
         endpoint(resolved),
-        firstResponsesRequest(resolved, policy, outputTokens),
+        firstBody(outputTokens),
         request.credential,
         fetcher,
         remainingTimeoutMs(deadline),
@@ -538,7 +551,7 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
     };
     await postStream(
       endpoint(resolved),
-      firstChatRequest(resolved, policy, outputTokens),
+      firstBody(outputTokens),
       request.credential,
       fetcher,
       remainingTimeoutMs(deadline),
@@ -565,6 +578,14 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
     ? check("effort", "skipped", "No reasoning effort was requested.")
     : check("effort", "passed", `Accepted the requested ${effort} reasoning effort.`));
 
+  if (direct) {
+    let rows;
+    try { rows = JSON.parse(first.text.trim()).paragraphs; } catch { /* Report unusable text below. */ }
+    if (first.finishReason !== "stop" || JSON.stringify(rows) !== '[[0,"好"]]' || first.toolCalls.length) {
+      return failedReport(checks, new ProbeFailure("PROVIDER_PROTOCOL_INVALID", "The provider did not return the requested translation JSON."));
+    }
+    return { status: "ready", checks: orderedChecks(checks), message: "The provider returned the requested translation JSON." };
+  }
   const toolCall = validatedToolCall(first.toolCalls);
   if (toolCall === undefined) {
     checks.set("tool_call", check("tool_call", "failed", "The provider did not return the requested structured tool call."));

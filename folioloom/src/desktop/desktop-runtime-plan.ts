@@ -29,7 +29,7 @@ export interface DesktopTranslationRuntime {
 }
 
 export interface DesktopRuntimeResolver {
-  resolve(): Promise<DesktopTranslationRuntime | undefined>;
+  resolve(workflow?: "direct" | "supervised"): Promise<DesktopTranslationRuntime | undefined>;
 }
 
 export interface NormalizedDesktopModelProfile {

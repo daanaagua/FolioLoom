@@ -36,7 +36,7 @@ async function fixture() {
   return { options, calls: () => calls, snapshots };
 }
 
-test("protocol five commits a shared revision, patches peers and historical versions, and dispatches no reviews", async () => {
+test("the current direct protocol commits a shared revision, patches peers and historical versions, and dispatches no reviews", async () => {
   const f = await fixture(); const result = await runBook(f.options);
   assert.equal(result.outcome, "completed"); assert.equal(f.calls(), result.status.totalWindows);
   assert.equal(f.snapshots[1][0].revision, 1); assert.equal(f.snapshots[2][0].revision, 1);

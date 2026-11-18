@@ -1,3 +1,4 @@
+import { providerUsageReconciled } from "../providers/chat-usage.js";
 import {
   Agent,
   type AgentMessage,
@@ -21,9 +22,10 @@ import type { AgentPhase } from "../domain/types.js";
 import { BudgetLedger, type BudgetCounter } from "../kernel/budget.js";
 import { CapabilityRegistry } from "../kernel/capabilities.js";
 import { MemoryEventLog } from "../kernel/event-log.js";
+import { configuredProviderId, providerRegistry } from "../providers/registry.js";
 import { createProviderRuntime } from "../providers/runtime.js";
 import { preflightProviderStream } from "../providers/preflight.js";
-import type { ModelProfile, ProviderEffort } from "../providers/types.js";
+import type { ProviderId, ProviderEffort } from "../providers/types.js";
 import { asKernelTools, type TypedToolSpec } from "../tools/tool-spec.js";
 import { effectiveSystemPrompt } from "./task-context.js";
 
@@ -193,7 +195,7 @@ export function piRunUsageComplete(run: PiRunResult): boolean {
   const responses = run.providerResponses ?? run.messages.filter(assistant);
   if (!Number.isSafeInteger(run.modelCalls) || run.modelCalls < 0 || responses.length !== run.modelCalls) return false;
   const fields = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const;
-  if (responses.some(m => fields.some(k => !Number.isFinite(m.usage[k]) || m.usage[k] < 0)
+  if (responses.some(m => !providerUsageReconciled(m.usage) || fields.some(k => !Number.isFinite(m.usage[k]) || m.usage[k] < 0)
     || !(m.usage.totalTokens > 0) || (m.usage.reasoning !== undefined
       && (!Number.isFinite(m.usage.reasoning) || m.usage.reasoning < 0 || m.usage.reasoning > m.usage.output)))) return false;
   return fields.every(k => Number.isFinite(run.usage[k]) && run.usage[k] >= 0
@@ -517,29 +519,22 @@ export class PiRuntime {
   }
 }
 
-function deepSeekProfile(config: PilotModelConfig): ModelProfile {
-  return {
-    providerId: "deepseek",
-    modelId: config.model,
-    reasoningEffort: config.reasoningEffort as ProviderEffort,
-  };
+function configuredRuntime(config: PilotModelConfig, providerId: ProviderId = configuredProviderId(config.provider)) {
+  const definition = providerRegistry.get(providerId);
+  return createProviderRuntime({
+    providerId, modelId: config.model,
+    ...(definition.capabilities.efforts.length ? {reasoningEffort: config.reasoningEffort as ProviderEffort} : {}),
+    ...(definition.allowCustomBaseUrl ? {customBaseUrl: config.baseUrl} : {}),
+  }, config.apiKeyForRuntime(), {trustedBaseUrl: config.baseUrl, timeoutMs: config.timeoutMs});
 }
 
-function deepSeekRuntime(config: PilotModelConfig) {
-  return createProviderRuntime(
-    deepSeekProfile(config),
-    config.apiKeyForRuntime(),
-    {
-      trustedBaseUrl: config.baseUrl,
-      timeoutMs: config.timeoutMs,
-    },
-  );
-}
+export function createConfiguredModel(config: PilotModelConfig) { return configuredRuntime(config).model; }
+export function createConfiguredStreamFn(config: PilotModelConfig): StreamFn { return configuredRuntime(config).streamFn; }
 
 export function createDeepSeekModel(
   config: PilotModelConfig,
 ): Model<"openai-completions"> {
-  const runtime = deepSeekRuntime(config);
+  const runtime = configuredRuntime(config, "deepseek");
   if (runtime.model.api !== "openai-completions") {
     throw new TypeError("DeepSeek must use the OpenAI chat-completions runtime");
   }
@@ -547,5 +542,5 @@ export function createDeepSeekModel(
 }
 
 export function createDeepSeekStreamFn(config: PilotModelConfig): StreamFn {
-  return deepSeekRuntime(config).streamFn;
+  return configuredRuntime(config, "deepseek").streamFn;
 }

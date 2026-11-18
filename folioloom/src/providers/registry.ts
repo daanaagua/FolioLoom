@@ -75,6 +75,11 @@ export interface DiscoverModelsRequest {
   forceLive?: boolean;
 }
 
+/** CLI configuration permits named OpenAI-compatible endpoints as well as built-in presets. */
+export function configuredProviderId(name: string): ProviderId {
+  return providerRegistry.list().find(p => p.id === name)?.id ?? "openai-compatible";
+}
+
 export class ProviderModelConfigurationError extends Error {
   readonly code: "DEEPSEEK_MODEL_RETIRED";
 

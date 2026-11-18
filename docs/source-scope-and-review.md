@@ -53,6 +53,13 @@ the replacement artifact has been generated.
 Legacy manifests retain their existing source versions and run identities. They
 do not acquire original-book coverage evidence retroactively.
 
+EPUB paragraphs containing only valid structural slots and whitespace are
+preserved exactly. Direct translation copies these layout paragraphs locally
+without asking a model to invent text; ordinary paragraphs still require a
+nonempty translation. Template export retains their slots and rejects changed
+layout or empty translated prose. Saved responses are revalidated before new
+requests, with their original source coordinates and usage records retained.
+
 ## Free scan and bounded semantic comparison
 
 Create a review plan from a completed translation without constructing a provider:

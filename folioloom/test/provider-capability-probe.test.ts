@@ -418,3 +418,17 @@ test("capability probe sends Bailian's Qwen reasoning control as an on/off toggl
   assert.equal("reasoning_effort" in (enabledProvider.requests[0]?.body ?? {}), false);
   assert.equal("reasoning_effort" in (disabledProvider.requests[0]?.body ?? {}), false);
 });
+
+test("direct probe accepts ordered JSON on a text-only endpoint in one turn", async () => {
+  let requests = 0;
+  const report = await probeProviderCapabilities({ profile: { providerId: "openai-compatible", customBaseUrl: "https://fixture.invalid", modelId: "plain" },
+    workflow: "direct", credential: "fixture", fetch: async (_url, init) => {
+      requests++;
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.tools, undefined);
+      const event = {choices:[{delta:{content:'{"paragraphs":[[0,"好"]]}'},finish_reason:"stop"}]};
+      return new Response("data: " + JSON.stringify(event) + "\n\ndata: [DONE]\n\n", {headers:{"content-type":"text/event-stream"}});
+    }});
+  assert.equal(report.status, "ready"); assert.equal(requests, 1);
+  assert.equal(report.checks.find(c => c.id === "tool_round_trip")?.status, "skipped");
+});
