@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
 
@@ -192,6 +192,54 @@ function initialize(
   store.initializeWindowPlan(runId, windows);
   return runId;
 }
+
+test("auditRows preserves the full projection and uses constant queries for one or 256 windows", t => {
+  const path = fixturePath();
+  t.after(() => rmSync(dirname(path), { recursive: true, force: true }));
+  const store = new LosslessBookStore(path);
+  const count = 256;
+  const source = "x".repeat(count + 1);
+  const base = sourceInput();
+  const members = Array.from(source, (sourceText, index) => ({ ...blocks()[0]!, sourceText, sourceHash: sha256(sourceText),
+    id: blockId(base.sourceVersion, index, index + 1, sourceText), canonicalStart: index, canonicalEnd: index + 1, globalIndex: index, tokenCount: 1 }));
+  const makeWindow = (ordinal: number, group: LosslessBlock[]): BookWindowPlan => ({ windowId: "window-" + ordinal, ordinal, chapterId: "chapter",
+    chapterTitle: null, blockIds: group.map(block => block.id), globalIndexes: group.map(block => block.globalIndex),
+    sourceChars: group.length, sourceTokens: group.length, oversized: false });
+  const small = [makeWindow(0, members)];
+  const large = Array.from({ length: count }, (_, index) => makeWindow(index, index ? [members[index + 1]!] : members.slice(0, 2)));
+  try {
+    store.registerSource({ ...base, rawSha256: sha256(source), canonicalSha256: sha256(source), canonicalChars: source.length,
+      ranges: [{ ...base.ranges[0]!, canonicalEnd: source.length }] });
+    store.replaceDerivedPlan(base.sourceVersion, { blocks: members, annotations: [] });
+    store.initializeWindowPlan(store.createTranslationRun(runMeta("small", "small")), small);
+    store.initializeWindowPlan(store.createTranslationRun(runMeta("large", "large")), large);
+    const raw = new DatabaseSync(path);
+    try {
+      raw.prepare("DELETE FROM window_membership WHERE run_id=? AND window_id=?").run("run-large", large.at(-1)!.windowId);
+      raw.prepare("UPDATE window_membership SET position=2 WHERE run_id=? AND window_id=? AND position=0").run("run-large", large[0]!.windowId);
+    } finally { raw.close(); }
+  } finally { store.close(); }
+  large[0]!.blockIds.reverse(); large[0]!.globalIndexes.reverse();
+  large.at(-1)!.blockIds = []; large.at(-1)!.globalIndexes = [];
+  const reader = LosslessBookStore.openReadOnly(path);
+  try {
+    const all = t.mock.method(StatementSync.prototype, "all"), get = t.mock.method(StatementSync.prototype, "get");
+    const executions = () => all.mock.callCount() + get.mock.callCount();
+    const measure = (name: string, plan: BookWindowPlan[]) => {
+      const start = executions();
+      const runId = "run-" + name;
+      const rows = reader.auditRows(runId);
+      const queries = executions() - start;
+      const windows = plan.map(window => ({ ...window, status: "pending", attemptCount: 0, snapshotId: null, budget: {}, warnings: [], lastError: "" }));
+      assert.deepEqual(rows, { runId, sourceVersion: base.sourceVersion, protocolVersion: "lossless-v5-1", modelId: name, status: "running",
+        windows, translations: [], knowledge: [], snapshotIds: ["snapshot-" + name] });
+      assert.deepEqual(reader.auditState(runId).windows, windows);
+      t.diagnostic(JSON.stringify({ windows: plan.length, queries }));
+      return queries;
+    };
+    assert.equal(measure("small", small), measure("large", large));
+  } finally { reader.close(); }
+});
 
 test("derived surface quarantine versions only certified noise, preserves history and is idempotent", () => {
   const path = fixturePath();

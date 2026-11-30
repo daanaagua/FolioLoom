@@ -8,6 +8,7 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
 import { ModelProviderError } from "../src/agents/pi-runtime.js";
+import { DesktopSourceService } from "../src/desktop/desktop-source-service.js";
 import {
   buildCodexTranslationRuntimeSet,
   buildTranslationRuntimeSet,
@@ -302,7 +303,8 @@ test("native book import creates a certified project without the Python control 
   const directory = mkdtempSync(join(tmpdir(), "v5-cli-import-"));
   const source = join(directory, "source.txt");
   const project = join(directory, "project");
-  writeFileSync(source, "A complete source paragraph.\n\nA second paragraph.", "utf8");
+  const raw = Buffer.from("A complete source paragraph.\r\n\r\nA second paragraph. 😀", "utf8");
+  writeFileSync(source, raw);
   const originalLog = console.log;
   let output = "";
   console.log = (value?: unknown) => {
@@ -315,9 +317,25 @@ test("native book import creates a certified project without the Python control 
       "--project", project,
       "--source-language", "en",
     ]);
-    assert.equal(existsSync(join(project, "source_manifest.json")), true);
-    assert.equal(existsSync(join(project, "source.txt")), true);
-    assert.equal(JSON.parse(output).canonicalChars, 49);
+    const result = JSON.parse(output);
+    const manifest = JSON.parse(readFileSync(result.manifestPath, "utf8"));
+    const canonical = raw.toString("utf8").replaceAll("\r\n", "\n");
+    assert.equal(manifest.schema_version, "v5-source-ledger-1");
+    assert.equal(manifest.coordinate_unit, "unicode_scalar");
+    assert.equal(manifest.raw_path, "source/original.txt");
+    assert.deepEqual(readFileSync(join(project, manifest.raw_path)), raw);
+    assert.equal(manifest.raw_sha256, createHash("sha256").update(raw).digest("hex"));
+    assert.equal(manifest.canonical_path, "source.txt");
+    assert.equal(readFileSync(join(project, manifest.canonical_path), "utf8"), canonical);
+    assert.equal(manifest.canonical_chars, [...canonical].length);
+    assert.equal(result.canonicalChars, manifest.canonical_chars);
+    assert.equal(manifest.canonical_sha256, createHash("sha256").update(canonical).digest("hex"));
+    assert.equal(manifest.source_scope.path, "source_scope.json");
+    assert.equal(manifest.source_scope.sha256, createHash("sha256").update(readFileSync(join(project, manifest.source_scope.path))).digest("hex"));
+    const desktop = new DesktopSourceService({ projectsRoot: join(directory, "desktop") });
+    const imported = await desktop.importSource({ sourcePath: source, sourceLanguage: "en" });
+    assert.equal(imported.status, "ready");
+    assert.deepEqual(JSON.parse(readFileSync(imported.manifestPath, "utf8")), manifest);
   } finally {
     console.log = originalLog;
     rmSync(directory, { recursive: true, force: true });
