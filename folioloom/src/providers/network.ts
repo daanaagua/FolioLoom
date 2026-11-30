@@ -48,7 +48,12 @@ export function providerNetworkError(error: unknown, phase?: "before-response-he
 let initialized = false;
 let installedFetch: typeof fetch | undefined;
 export type ProviderTlsCompatibility = "default" | "classical";
-interface NetworkScope { chatUsage?: ChatUsageReceipt; failure?: ProviderNetworkError; tlsCompatibility?: ProviderTlsCompatibility }
+export interface NetworkScope {
+  chatUsage?: ChatUsageReceipt;
+  failure?: ProviderNetworkError;
+  tlsCompatibility?: ProviderTlsCompatibility;
+  customRequest?: { url: string; noAuth: boolean };
+}
 const scopes = new AsyncLocalStorage<NetworkScope>();
 let proxySnapshot: Record<string, string> = {};
 let classicalDispatcher: EnvHttpProxyAgent | undefined;
@@ -104,8 +109,16 @@ export function ensureProviderNetwork(): void {
     installedFetch = async (input, init) => {
       const scope = scopes.getStore();
       try {
-        const request = scope?.tlsCompatibility === "classical" ? { ...init, dispatcher: compatibleDispatcher() } : init;
-        const response = await underlyingFetch(input, request);
+        let request = init;
+        if (scope?.customRequest) {
+          const url = new URL(input instanceof Request ? input.url : input);
+          if (url.href !== scope.customRequest.url) throw new Error("Custom provider request changed endpoint");
+          const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+          if (scope.customRequest.noAuth) headers.delete("authorization");
+          request = { ...init, headers, redirect: "error" };
+        }
+        const routed = scope?.tlsCompatibility === "classical" ? { ...request, dispatcher: compatibleDispatcher() } : request;
+        const response = await underlyingFetch(input, routed);
         return scope?.chatUsage ? scope.chatUsage.observeResponse(response) : response;
       }
       catch (error) {

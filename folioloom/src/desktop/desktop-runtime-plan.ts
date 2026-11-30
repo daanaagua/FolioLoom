@@ -3,7 +3,8 @@ import type { Model } from "@earendil-works/pi-ai";
 
 import type { TranslationRuntime, TranslationRuntimeSet } from "../fullbook/types.js";
 import { validateRuntimeVariants } from "../fullbook/optimization-policy.js";
-import type { ModelProfile, ProviderEffort } from "../providers/types.js";
+import type { CustomEndpointOptions, ModelProfile, ProviderEffort } from "../providers/types.js";
+import { CUSTOM_OPTION_KEYS, customEndpointOptions } from "../providers/custom-endpoint.js";
 import type { DesktopTrialMode } from "./contracts.js";
 import {
   explicitThinkingLevel,
@@ -32,7 +33,7 @@ export interface DesktopRuntimeResolver {
   resolve(workflow?: "direct" | "supervised"): Promise<DesktopTranslationRuntime | undefined>;
 }
 
-export interface NormalizedDesktopModelProfile {
+export interface NormalizedDesktopModelProfile extends CustomEndpointOptions {
   providerId: string;
   modelId: string;
   reasoningEffort?: string;
@@ -71,6 +72,7 @@ function normalizedModelProfile(
     ...(raw?.customBaseUrl === undefined ? {} : {
       customBaseUrl: nonempty(raw.customBaseUrl, `${label} custom base URL`),
     }),
+    ...customEndpointOptions(raw.providerId, raw),
   };
 }
 
@@ -102,6 +104,7 @@ function profileWithEffort(
     ...(profile.customBaseUrl === undefined ? {} : {
       customBaseUrl: profile.customBaseUrl,
     }),
+    ...customEndpointOptions(profile.providerId, profile),
   };
 }
 
@@ -112,7 +115,8 @@ function sameProfile(
   return left.providerId === right.providerId
     && left.modelId === right.modelId
     && left.reasoningEffort === right.reasoningEffort
-    && left.customBaseUrl === right.customBaseUrl;
+    && left.customBaseUrl === right.customBaseUrl
+    && CUSTOM_OPTION_KEYS.every(key => left[key] === right[key]);
 }
 
 function translationRuntime(

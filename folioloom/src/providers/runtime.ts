@@ -4,7 +4,8 @@ import type { Api, AssistantMessage, Model, OpenAICompletionsCompat, OpenAIRespo
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { ensureProviderNetwork, providerNetworkError, withProviderNetwork, providerTlsCompatibility, type ProviderNetworkError, type ProviderTlsCompatibility } from "./network.js";
+import { ensureProviderNetwork, providerNetworkError, withProviderNetwork, providerTlsCompatibility, type NetworkScope, type ProviderTlsCompatibility } from "./network.js";
+import { customEndpointOptions, endpointCredential, validateCustomOpenAICompatibleBaseUrl } from "./custom-endpoint.js";
 import { createProviderPreflight, registerProviderPreflight } from "./preflight.js";
 
 import { providerRegistry, toInternalThinking } from "./registry.js";
@@ -23,13 +24,6 @@ export interface ProviderRuntimeOptions {
   tlsCompatibility?: ProviderTlsCompatibility;
 }
 
-function requireCredential(value: SecretCredential): SecretCredential {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new TypeError("provider credential must be a non-empty string");
-  }
-  return value;
-}
-
 function chatCompat(resolved: ResolvedProviderProfile, policy: ProviderWirePolicy): OpenAICompletionsCompat {
   return {
     thinkingFormat: policy.thinkingFormat,
@@ -44,6 +38,7 @@ function chatCompat(resolved: ResolvedProviderProfile, policy: ProviderWirePolic
 function createModel(resolved: ResolvedProviderProfile, baseUrl: string): ProviderModel {
   const capabilities = resolved.definition.capabilities;
   const policy = providerWirePolicy(resolved);
+  const options = customEndpointOptions(resolved.profile.providerId, resolved.profile);
   const common = {
     id: resolved.profile.modelId,
     name: resolved.profile.modelId,
@@ -56,6 +51,7 @@ function createModel(resolved: ResolvedProviderProfile, baseUrl: string): Provid
     maxTokens: capabilities.maxTokens,
     ...(capabilities.reviewLimits ? { reviewLimits: { ...capabilities.reviewLimits } } : {}),
     thinkingLevelMap: policy.thinkingLevelMap,
+    ...(Object.keys(options).length ? { customOptions: options } : {}),
   };
   if (resolved.definition.apiFamily === "openai-responses") {
     const model: Model<"openai-responses"> = {
@@ -81,13 +77,14 @@ export function createProviderRuntime(
   options: ProviderRuntimeOptions = {},
 ): ProviderRuntime {
   const resolved = providerRegistry.resolve(profile);
-  const apiKey = requireCredential(credential);
+  const apiKey = endpointCredential(resolved.profile, credential);
   const tlsCompatibility = providerTlsCompatibility(options.tlsCompatibility);
   const baseUrl = options.trustedBaseUrl === undefined
     ? resolved.baseUrl
     : options.trustedBaseUrl.trim().replace(/\/$/, "");
-  if (baseUrl.length === 0) {
-    throw new TypeError("trusted provider base URL must be a non-empty string");
+  const canonicalUrl = validateCustomOpenAICompatibleBaseUrl(baseUrl, resolved.profile);
+  if (resolved.definition.allowCustomBaseUrl && canonicalUrl !== resolved.baseUrl) {
+    throw new TypeError("Custom provider credential cannot be used with a different base URL");
   }
   const model = createModel(resolved, baseUrl);
   const internalThinking = profile.reasoningEffort === undefined
@@ -100,12 +97,16 @@ export function createProviderRuntime(
     ensureProviderNetwork();
     const output = createAssistantMessageEventStream();
     const chatUsage = streamModel.api === "openai-completions" ? new ChatUsageReceipt() : undefined;
-    const scope: { failure?: ProviderNetworkError; chatUsage?: ChatUsageReceipt; tlsCompatibility: ProviderTlsCompatibility } = { tlsCompatibility, chatUsage };
+    const scope: NetworkScope = { tlsCompatibility, chatUsage };
+    if (resolved.definition.allowCustomBaseUrl) {
+      const path = resolved.definition.apiFamily === "openai-responses" ? "/responses" : "/chat/completions";
+      scope.customRequest = { url: canonicalUrl + path, noAuth: resolved.profile.noAuth === true };
+    }
     void withProviderNetwork(scope, async () => {
       let partial: AssistantMessage | undefined;
       try {
         const events = api.streamSimple(streamModel, context, {
-          ...streamOptions, apiKey, maxRetries: 0,
+          ...streamOptions, apiKey: apiKey || "folioloom-local-no-auth", maxRetries: 0,
           ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
           ...(internalThinking === undefined ? {} : { reasoning: internalThinking }),
         });

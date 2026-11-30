@@ -1,3 +1,5 @@
+import type { CustomEndpointOptions } from "../providers/types.js";
+
 export type DesktopResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: DesktopError };
@@ -151,7 +153,7 @@ export interface DesktopModelProbe {
   checkedAt?: string;
 }
 
-export interface DesktopModelSummary {
+export interface DesktopModelSummary extends CustomEndpointOptions {
   providerId: string;
   modelId: string;
   reasoningEffort?: string;
@@ -172,18 +174,18 @@ export interface DesktopOnboardingState {
 }
 
 /** A one-shot credential may enter only through a request, never a response. */
-export interface DesktopDiscoverModelsRequest {
+export interface DesktopEndpointRequest extends CustomEndpointOptions {
   providerId: string;
-  apiKey?: string;
   customBaseUrl?: string;
 }
 
-export interface DesktopTestModelRequest {
-  providerId: string;
+export interface DesktopDiscoverModelsRequest extends DesktopEndpointRequest {
   apiKey?: string;
+}
+
+export interface DesktopTestModelRequest extends DesktopDiscoverModelsRequest {
   modelId: string;
   reasoningEffort?: string;
-  customBaseUrl?: string;
 }
 
 export interface DesktopTestModelResult {

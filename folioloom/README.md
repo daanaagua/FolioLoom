@@ -55,6 +55,14 @@ npm.cmd run desktop:dev
   `FolioLoom.exe`；旁边的 DLL、`resources` 和 `locales` 都是运行所需内容，不能只把 EXE
   单独移动出去。
 
+## 自定义模型接口
+
+在“更多服务 → 自定义 OpenAI-compatible”中先填写完整 Base URL，再输入该地址的密钥。端口或路径不同的服务分别保存密钥；切换地址会清空正在编辑的密钥。系统安全存储不可用时，新输入的密钥只保留在本次会话。升级后，仅能确定原活动地址的旧密钥会保留；其余地址请重新输入。
+
+默认使用 Chat Completions 和 `max_completion_tokens`。较老的 Chat 接口可改为 `max_tokens`；Responses 接口使用 `max_output_tokens`。推理强度默认“不传”，仅选择服务端支持的档位。模型名可手填；“刷新模型”不会替换已有选择，“测试连接”会实际请求流式翻译响应。
+
+回环地址可以使用 HTTP。对 RFC1918 地址或 `.local` 主机，只有勾选“允许内网 HTTP”才可以明文连接；公网地址必须使用 HTTPS。对不要求鉴权的本地服务勾选“本地端点不使用 API Key”，模型扫描、连接检查和翻译均不会发送认证头。填写最终接口地址，自定义请求不会跟随重定向。CLI 示例见[服务商网络配置](../docs/provider-network.md#custom-endpoints)。
+
 ## 动态调度档位
 
 整本运行可以在不改变逻辑窗口、提交顺序、质量校验或数据库结构的前提下，动态选择同一模型的上下文档案、合法 effort、响应协议和并发批次。三个档位使用同一套质量硬门：

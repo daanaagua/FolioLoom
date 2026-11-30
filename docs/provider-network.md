@@ -17,6 +17,29 @@ Model discovery, capability checks, connection preflight, and native generation
 use the same configured HTTP/fetch route. External CLI workers retain their own
 network configuration. Networking code stays in the desktop main process.
 
+## Custom endpoints
+
+For a named compatible provider, select only the wire options the server supports:
+
+```yaml
+llm:
+  active_provider: local-model
+  providers:
+    local-model:
+      base_url: http://localhost:8080/tenant/v1
+      no_auth: true
+      api_family: openai-responses
+      models:
+        draft: local-model-id
+      request_options:
+        draft:
+          reasoning_effort: low
+```
+
+Run `npm run folioloom -- book run --manifest source_manifest.json --store book.db --config config.yaml` from the engine directory. For Chat, omit `api_family` (or set `openai-chat`); `output_token_field` defaults to `max_completion_tokens` and may be set to `max_tokens`. Responses always uses `max_output_tokens`. Omit `reasoning_effort` to send no effort; compatible servers may support `minimal`, `low`, `medium`, `high` or `xhigh`. Chat sends `reasoning_effort` and Responses sends `reasoning.effort`.
+
+Keyed endpoints use the existing `api_key` or CLI credential source. Explicit `no_auth: true` is local-only and ignores those credentials. HTTP outside loopback requires `allow_lan_http: true` and an RFC1918 address or a `.local` hostname; public hosts require HTTPS. Discovery, streaming probes and translation use the final URL directly, without following redirects. In the desktop model setup these settings are under the custom provider; stored keys are isolated by normalized URL, including port and path.
+
 ## Before translation
 
 The book runner performs a fresh read-only `GET /models` check before acquiring

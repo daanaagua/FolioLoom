@@ -139,6 +139,7 @@ function importApi(options: {
     confirmSourceEncoding: unavailable,
     getOnboardingState: unavailable,
     discoverModels: unavailable,
+    customCredentialStatus: unavailable,
     testModel: unavailable,
     forgetCredential: unavailable,
     startTrial: unavailable,

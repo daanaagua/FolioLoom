@@ -1,4 +1,5 @@
-import type { ProviderEffort, ProviderId } from "../providers/types.js";
+import type { CustomEndpointOptions, ProviderEffort, ProviderId } from "../providers/types.js";
+import { customEndpointOptions, validateCustomOpenAICompatibleBaseUrl } from "../providers/custom-endpoint.js";
 import { isCurrentDeepSeekModelId } from "../providers/presets.js";
 import {
   DesktopCredentialStore,
@@ -59,13 +60,13 @@ export interface DesktopCapabilityReport {
 export interface DesktopProviderRegistry {
   listProviders(): readonly DesktopRegisteredProvider[];
   discoverModels(
-    request: Pick<DesktopModelPreference, "providerId" | "customBaseUrl">,
+    request: Omit<DesktopDiscoverModelsRequest, "apiKey">,
     credential: string,
   ): Promise<readonly DesktopRegistryModelOption[]>;
   probe(profile: DesktopModelPreference, credential: string): Promise<DesktopCapabilityReport>;
 }
 
-export interface DesktopDiscoverModelsRequest {
+export interface DesktopDiscoverModelsRequest extends CustomEndpointOptions {
   providerId: ProviderId;
   customBaseUrl?: string;
   apiKey?: string;
@@ -108,20 +109,24 @@ function requiredText(value: string, label: string): string {
   return normalized;
 }
 
-function profileFrom(request: DesktopTestModelRequest): DesktopModelPreference {
+function endpointFrom(request: DesktopDiscoverModelsRequest): Omit<DesktopDiscoverModelsRequest, "apiKey"> {
   const providerId = requiredText(request.providerId, "providerId") as ProviderId;
+  const options = customEndpointOptions(providerId, request);
+  if (providerId === "openai-compatible") return { providerId, ...options,
+    customBaseUrl: validateCustomOpenAICompatibleBaseUrl(request.customBaseUrl ?? "", options) };
+  if (request.customBaseUrl !== undefined) throw new TypeError("此服务商不支持自定义接口地址。");
+  return { providerId };
+}
+
+function profileFrom(request: DesktopTestModelRequest): DesktopModelPreference {
   const modelId = requiredText(request.modelId, "modelId");
   const reasoningEffort = request.reasoningEffort === undefined
     ? undefined
     : requiredText(request.reasoningEffort, "reasoningEffort") as ProviderEffort;
-  const customBaseUrl = request.customBaseUrl === undefined
-    ? undefined
-    : requiredText(request.customBaseUrl, "customBaseUrl");
   return {
-    providerId,
+    ...endpointFrom(request),
     modelId,
     ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-    ...(customBaseUrl === undefined ? {} : { customBaseUrl }),
   };
 }
 
@@ -145,6 +150,7 @@ function probeSummary(
     status: report.status,
     providerId: profile.providerId,
     modelId: profile.modelId,
+    ...(profile.customBaseUrl ? { customBaseUrl: profile.customBaseUrl } : {}),
     ...(report.code === undefined ? {} : { code: report.code }),
     message: redactSecret(report.message, credential),
     retryable: report.retryable,
@@ -157,6 +163,7 @@ function failedProbeSummary(checkedAt: string, profile: DesktopModelPreference):
     status: "failed",
     providerId: profile.providerId,
     modelId: profile.modelId,
+    ...(profile.customBaseUrl ? { customBaseUrl: profile.customBaseUrl } : {}),
     code: "PROBE_FAILED",
     message: "模型连通性测试失败，请检查设置后重试。",
     retryable: true,
@@ -179,11 +186,14 @@ export class DesktopModelService {
     this.#preferences = options.preferences;
     this.#credentials = options.credentials;
     this.#now = options.now ?? (() => new Date().toISOString());
+    this.#credentials.migrateLegacyCustomCredential(this.#preferences.loadState().activeModelProfile);
   }
 
   listProviders(): readonly DesktopProviderSummary[] {
+    const active = this.#preferences.loadState().activeModelProfile;
     return this.#providers.listProviders().map((provider) => {
-      const credential = this.#credentials.read(provider.id);
+      const credential = provider.id !== "openai-compatible" ? this.#credentials.read(provider.id)
+        : active?.providerId === provider.id ? this.#credentials.describeCustom(active) : { status: "missing" as const };
       return {
         id: provider.id,
         displayName: provider.displayName,
@@ -203,16 +213,11 @@ export class DesktopModelService {
   async discoverModels(request: DesktopDiscoverModelsRequest): Promise<readonly DesktopModelOption[]> {
     const providerId = requiredText(request.providerId, "providerId") as ProviderId;
     const provider = this.#registeredProvider(providerId);
-    const customBaseUrl = request.customBaseUrl === undefined
-      ? undefined
-      : requiredText(request.customBaseUrl, "customBaseUrl");
-    this.#assertCustomBaseUrlAllowed(provider, customBaseUrl);
-    const credential = this.#credentialFor(providerId, request.apiKey);
+    const endpoint = endpointFrom(request);
+    this.#assertCustomBaseUrlAllowed(provider, endpoint.customBaseUrl);
+    const credential = this.#credentialFor(endpoint, request.apiKey);
     try {
-      const models = await this.#providers.discoverModels({
-        providerId,
-        ...(customBaseUrl === undefined ? {} : { customBaseUrl }),
-      }, credential);
+      const models = await this.#providers.discoverModels(endpoint, credential);
       return models
         .filter((model) => typeof model.id === "string" && model.id.trim().length > 0)
         .map((model) => {
@@ -234,7 +239,7 @@ export class DesktopModelService {
     const profile = profileFrom(request);
     const provider = this.#registeredProvider(profile.providerId);
     this.#assertCustomBaseUrlAllowed(provider, profile.customBaseUrl);
-    const credential = this.#credentialFor(profile.providerId, request.apiKey);
+    const credential = this.#credentialFor(profile, request.apiKey);
     const checkedAt = this.#now();
     let report: DesktopProbeSummary;
     try {
@@ -245,7 +250,7 @@ export class DesktopModelService {
 
     const state = this.#preferences.loadState();
     if (report.status === "ready") {
-      this.#credentials.save(profile.providerId, credential);
+      if (!profile.noAuth) this.#credentials.save(profile, credential);
       this.#preferences.saveState({
         ...state,
         activeModelProfile: report.code === "DIRECT_READY" ? { ...profile, directOnly: true } : profile,
@@ -257,14 +262,24 @@ export class DesktopModelService {
     return { report, snapshot: this.snapshot() };
   }
 
-  forgetCredential(providerIdInput: ProviderId): void {
+  customCredentialStatus(request: DesktopDiscoverModelsRequest): DesktopCredentialReadResult["status"] {
+    if (request.providerId !== "openai-compatible") throw new TypeError("Expected a custom endpoint");
+    const endpoint = endpointFrom(request);
+    return this.#credentials.describeCustom(endpoint).status;
+  }
+
+  forgetCredential(providerIdInput: ProviderId, endpoint?: DesktopDiscoverModelsRequest): void {
     const providerId = requiredText(providerIdInput, "providerId") as ProviderId;
     this.#registeredProvider(providerId);
-    this.#credentials.forget(providerId);
     const state = this.#preferences.loadState();
+    const active = state.activeModelProfile;
+    const target = endpoint ? endpointFrom(endpoint) : active?.providerId === providerId ? active : undefined;
+    if (target && target.providerId !== providerId) throw new TypeError("Credential provider mismatch");
+    if (providerId === "openai-compatible" && !target) return;
+    this.#credentials.forget(target ?? providerId);
     this.#preferences.saveState({
       ...state,
-      ...(state.activeModelProfile?.providerId === providerId ? { activeModelProfile: undefined } : {}),
+      ...(active?.providerId === providerId && active.customBaseUrl === target?.customBaseUrl ? { activeModelProfile: undefined } : {}),
     });
   }
 
@@ -283,19 +298,22 @@ export class DesktopModelService {
       };
       this.#preferences.saveState(state);
     }
+    const latestProbe = state.latestProbe?.providerId === "openai-compatible"
+      && state.latestProbe.customBaseUrl !== state.activeModelProfile?.customBaseUrl ? undefined : state.latestProbe;
     return {
       providers: this.listProviders(),
       ...(state.activeModelProfile === undefined ? {} : { activeModelProfile: state.activeModelProfile }),
-      ...(state.latestProbe === undefined ? {} : { latestProbe: state.latestProbe }),
-      credentialStore: this.#credentials.snapshot(),
+      ...(latestProbe === undefined ? {} : { latestProbe }),
+      credentialStore: this.#credentials.snapshot(state.activeModelProfile),
     };
   }
 
-  #credentialFor(providerId: ProviderId, suppliedApiKey: string | undefined): string {
+  #credentialFor(endpoint: DesktopDiscoverModelsRequest, suppliedApiKey: string | undefined): string {
+    if (endpoint.noAuth) return "";
     if (suppliedApiKey !== undefined) {
       return requiredText(suppliedApiKey, "API Key");
     }
-    const stored = this.#credentials.read(providerId);
+    const stored = this.#credentials.read(endpoint);
     if (stored.status === "available") {
       return stored.credential;
     }

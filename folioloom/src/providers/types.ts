@@ -55,7 +55,14 @@ export interface ProviderDefinition {
   capabilities: ProviderCapabilities;
 }
 
-export interface ModelProfile {
+export interface CustomEndpointOptions {
+  apiFamily?: ProviderApiFamily;
+  outputTokenField?: ProviderOutputTokenField;
+  allowLanHttp?: boolean;
+  noAuth?: boolean;
+}
+
+export interface ModelProfile extends CustomEndpointOptions {
   providerId: ProviderId;
   modelId: string;
   reasoningEffort?: ProviderEffort;
@@ -70,7 +77,7 @@ export interface ResolvedProviderProfile {
   baseUrl: string;
 }
 
-export type ProviderModel = Model<Api> & Pick<ProviderCapabilities, "reviewLimits">;
+export type ProviderModel = Model<Api> & Pick<ProviderCapabilities, "reviewLimits"> & { customOptions?: CustomEndpointOptions };
 
 export interface ProviderRuntime {
   model: ProviderModel;

@@ -59,6 +59,7 @@ function unavailableApi(): FolioLoomDesktopApi {
     confirmSourceEncoding: async () => unavailableResult(),
     getOnboardingState: async () => unavailableResult(),
     discoverModels: async () => unavailableResult(),
+    customCredentialStatus: async () => unavailableResult(),
     testModel: async () => unavailableResult(),
     forgetCredential: async () => unavailableResult(),
     startTrial: async (_request) => unavailableResult(),
@@ -382,6 +383,7 @@ export function App({ api }: AppProps): JSX.Element {
   }
 
   async function discoverModels(request: DesktopDiscoverModelsRequest): Promise<DesktopResult<readonly DesktopModelOption[]>> {
+    if (request.providerId === "openai-compatible") return desktopApi.discoverModels(request);
     setBusyAction("discover-models");
     try {
       const result = await desktopApi.discoverModels(request);
@@ -418,10 +420,10 @@ export function App({ api }: AppProps): JSX.Element {
     }
   }
 
-  async function forgetCredential(providerId: string): Promise<DesktopResult<DesktopOnboardingState>> {
+  async function forgetCredential(target: Parameters<FolioLoomDesktopApi["forgetCredential"]>[0]): Promise<DesktopResult<DesktopOnboardingState>> {
     setBusyAction("forget-credential");
     try {
-      const result = await desktopApi.forgetCredential(providerId);
+      const result = await desktopApi.forgetCredential(target);
       if (!result.ok) {
         setOperationError(result.error);
         return result;
@@ -636,6 +638,7 @@ export function App({ api }: AppProps): JSX.Element {
             onChooseSource={chooseSource}
             onConfirmSourceEncoding={confirmSourceEncoding}
             onDiscoverModels={discoverModels}
+            onCustomCredentialStatus={desktopApi.customCredentialStatus}
             onTestModel={testModel}
             onForgetCredential={forgetCredential}
             onStartTrial={startTrial}

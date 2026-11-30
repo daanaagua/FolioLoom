@@ -33,6 +33,7 @@ const desktopApi: FolioLoomDesktopApi = {
   confirmSourceEncoding: (request) => ipcRenderer.invoke("folioloom:confirm-source-encoding", request),
   getOnboardingState: () => ipcRenderer.invoke("folioloom:onboarding-state"),
   discoverModels: (request) => ipcRenderer.invoke("folioloom:discover-models", request),
+  customCredentialStatus: (request) => ipcRenderer.invoke("folioloom:custom-credential-status", request),
   testModel: (request) => ipcRenderer.invoke("folioloom:test-model", request),
   forgetCredential: (providerId) => ipcRenderer.invoke("folioloom:forget-credential", providerId),
   startTrial: (request) => ipcRenderer.invoke("folioloom:start-trial", request),

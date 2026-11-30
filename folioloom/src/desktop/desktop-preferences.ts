@@ -2,24 +2,22 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 
-import type { ProviderEffort, ProviderId } from "../providers/types.js";
+import type { CustomEndpointOptions, ModelProfile, ProviderEffort, ProviderId } from "../providers/types.js";
+import { customEndpointOptions, validateCustomOpenAICompatibleBaseUrl } from "../providers/custom-endpoint.js";
 import type { DesktopProjectRequest, DesktopRecentProject } from "./contracts.js";
 
 const PREFERENCES_SCHEMA = "folioloom-desktop-preferences-2";
 const LEGACY_PREFERENCES_SCHEMA = "folioloom-desktop-preferences-1";
 
-export interface DesktopModelPreference {
+export interface DesktopModelPreference extends ModelProfile {
   directOnly?: true;
-  providerId: ProviderId;
-  modelId: string;
-  reasoningEffort?: ProviderEffort;
-  customBaseUrl?: string;
 }
 
 export type DesktopProbeStatus = "ready" | "limited" | "failed";
 
 export interface DesktopProbePreference {
   status: DesktopProbeStatus;
+  customBaseUrl?: string;
   providerId?: ProviderId;
   modelId?: string;
   code?: string;
@@ -108,18 +106,24 @@ function modelPreference(value: unknown): DesktopModelPreference | undefined {
   if (candidate?.reasoningEffort !== undefined && reasoningEffort === undefined) {
     return undefined;
   }
-  const customBaseUrl = candidate?.customBaseUrl === undefined
+  let customBaseUrl = candidate?.customBaseUrl === undefined
     ? undefined
     : text(candidate.customBaseUrl);
   if (candidate?.customBaseUrl !== undefined && customBaseUrl === undefined) {
     return undefined;
   }
+  let options: CustomEndpointOptions;
+  try {
+    options = customEndpointOptions(providerId, candidate ?? {});
+    if (providerId === "openai-compatible") customBaseUrl = validateCustomOpenAICompatibleBaseUrl(customBaseUrl ?? "", options);
+  } catch { return undefined; }
   return {
     ...(candidate?.directOnly === true ? { directOnly: true as const } : {}),
     providerId: providerId as ProviderId,
     modelId,
     ...(reasoningEffort === undefined ? {} : { reasoningEffort: reasoningEffort as ProviderEffort }),
     ...(customBaseUrl === undefined ? {} : { customBaseUrl }),
+    ...options,
   };
 }
 
@@ -150,6 +154,7 @@ function probePreference(value: unknown): DesktopProbePreference | undefined {
   return {
     status,
     ...(providerId === undefined ? {} : { providerId: providerId as ProviderId }),
+    ...(providerId === "openai-compatible" && text(candidate.customBaseUrl) ? { customBaseUrl: text(candidate.customBaseUrl) } : {}),
     ...(modelId === undefined ? {} : { modelId }),
     ...(code === undefined ? {} : { code }),
     ...(message === undefined ? {} : { message }),

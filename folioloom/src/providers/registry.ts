@@ -13,6 +13,8 @@ import {
   isWellFormedModelId,
 } from "./presets.js";
 import { providerFetch, providerNetworkError } from "./network.js";
+import { authorizationHeaders, CUSTOM_EFFORTS, customEndpointOptions, endpointCredential, validateCustomOpenAICompatibleBaseUrl } from "./custom-endpoint.js";
+export { validateCustomOpenAICompatibleBaseUrl } from "./custom-endpoint.js";
 export { toInternalThinking, toProviderEffort } from "./effort.js";
 
 const MAX_DISCOVERED_MODELS = 500;
@@ -27,26 +29,6 @@ function requireText(value: string, label: string): string {
 
 function normalizeBaseUrl(value: string): string {
   return value.endsWith("/") ? value.slice(0, -1) : value;
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
-}
-
-export function validateCustomOpenAICompatibleBaseUrl(value: string): string {
-  let url: URL;
-  try {
-    url = new URL(requireText(value, "custom provider base URL"));
-  } catch {
-    throw new TypeError("custom provider base URL must be an HTTPS URL or loopback HTTP URL");
-  }
-  if (url.username.length > 0 || url.password.length > 0 || url.search.length > 0 || url.hash.length > 0) {
-    throw new TypeError("custom provider base URL must not include credentials, query parameters, or a fragment");
-  }
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHost(url.hostname))) {
-    throw new TypeError("custom provider base URL must be an HTTPS URL or loopback HTTP URL");
-  }
-  return normalizeBaseUrl(url.toString());
 }
 
 function uniqueSortedModelIds(value: unknown): string[] {
@@ -126,7 +108,8 @@ export class ProviderRegistry {
   }
 
   resolve(profile: ModelProfile): ResolvedProviderProfile {
-    const definition = this.get(profile.providerId);
+    let definition = this.get(profile.providerId);
+    const options = customEndpointOptions(profile.providerId, profile);
     const modelId = requireText(profile.modelId, "modelId");
     if (!isWellFormedModelId(modelId)) throw new TypeError("modelId is invalid");
     if (definition.id === "deepseek" && !isCurrentDeepSeekModelId(modelId)) {
@@ -136,11 +119,19 @@ export class ProviderRegistry {
       );
     }
     const reasoningEffort = profile.reasoningEffort;
+    if (definition.id === "openai-compatible") {
+      const apiFamily = options.apiFamily ?? definition.apiFamily;
+      const efforts = reasoningEffort !== undefined && CUSTOM_EFFORTS.includes(reasoningEffort) ? [reasoningEffort] : [];
+      definition = { ...definition, apiFamily, capabilities: { ...definition.capabilities,
+        efforts, reasoning: efforts.length > 0, ...(efforts.length ? { thinkingFormat: "openai" as const } : {}),
+        outputTokenField: options.outputTokenField ?? (apiFamily === "openai-responses" ? "max_output_tokens" : definition.capabilities.outputTokenField),
+      } };
+    }
     if (reasoningEffort !== undefined && !definition.capabilities.efforts.includes(reasoningEffort)) {
       throw new TypeError(`provider ${definition.id} does not support reasoning effort: ${reasoningEffort}`);
     }
     const baseUrl = definition.allowCustomBaseUrl
-      ? validateCustomOpenAICompatibleBaseUrl(profile.customBaseUrl ?? "")
+      ? validateCustomOpenAICompatibleBaseUrl(profile.customBaseUrl ?? "", options)
       : definition.defaultBaseUrl;
     return {
       definition,
@@ -150,6 +141,7 @@ export class ProviderRegistry {
         modelId,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         ...(definition.allowCustomBaseUrl ? { customBaseUrl: baseUrl } : {}),
+        ...options,
       },
     };
   }
@@ -158,9 +150,11 @@ export class ProviderRegistry {
     request.signal?.throwIfAborted();
     // Discovery must not depend on a previously selected model still existing.
     const definition = this.get(request.profile.providerId);
+    const options = customEndpointOptions(definition.id, request.profile);
     const baseUrl = definition.allowCustomBaseUrl
-      ? validateCustomOpenAICompatibleBaseUrl(request.profile.customBaseUrl ?? "")
+      ? validateCustomOpenAICompatibleBaseUrl(request.profile.customBaseUrl ?? "", options)
       : definition.defaultBaseUrl;
+    const credential = endpointCredential(options, request.credential);
     const fallback = definition.fallbackModels.map((id) => ({ id, source: "fallback" as const }));
     if (definition.modelDiscovery === "curated" && !request.forceLive) {
       return fallback;
@@ -177,7 +171,8 @@ export class ProviderRegistry {
     try {
       const response = await fetcher(modelsEndpoint(baseUrl), {
         method: "GET",
-        headers: { Authorization: `Bearer ${request.credential}` },
+        headers: authorizationHeaders(credential),
+        ...(definition.allowCustomBaseUrl ? { redirect: "error" } : {}),
         signal,
       });
       if (!response.ok) {
@@ -185,7 +180,7 @@ export class ProviderRegistry {
       }
       return uniqueSortedModelIds(await response.json())
         .filter((id) => definition.id !== "deepseek" || isCurrentDeepSeekModelId(id))
-        .filter((id) => request.credential.length === 0 || !id.includes(request.credential))
+        .filter((id) => !credential || !id.includes(credential))
         .map((id) => ({ id, source: "live" as const }));
     } catch (error) {
       request.signal?.throwIfAborted();

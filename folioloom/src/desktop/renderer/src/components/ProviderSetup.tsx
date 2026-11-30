@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 
 
 import type {
   DesktopDiscoverModelsRequest,
+  DesktopEndpointRequest,
   DesktopModelProbe,
   DesktopModelOption,
   DesktopModelSummary,
@@ -12,6 +13,8 @@ import type {
   DesktopTestModelResult,
 } from "../../../contracts.js";
 import { redactTechnicalDetails, TechnicalDetails } from "./TechnicalDetails.js";
+import { CUSTOM_OPTION_KEYS, customEndpointOptions, validateCustomOpenAICompatibleBaseUrl } from "../../../../providers/custom-endpoint.js";
+import type { CustomEndpointOptions } from "../../../../providers/types.js";
 
 interface ConnectionFeedback {
   status: DesktopModelProbe["status"];
@@ -26,11 +29,17 @@ interface ProviderSetupProps {
   busy: boolean;
   onDiscoverModels(request: DesktopDiscoverModelsRequest): Promise<DesktopResult<readonly DesktopModelOption[]>>;
   onTestModel(request: DesktopTestModelRequest): Promise<DesktopResult<DesktopTestModelResult>>;
-  onForgetCredential(providerId: string): Promise<DesktopResult<DesktopOnboardingState>>;
+  onCustomCredentialStatus?(request: DesktopEndpointRequest): Promise<DesktopResult<DesktopOnboardingProvider["credentialStatus"]>>;
+  onForgetCredential(target: string | DesktopEndpointRequest): Promise<DesktopResult<DesktopOnboardingState>>;
   onDraftValidityChange?(matchesActive: boolean): void;
 }
 
 const SAVED_CREDENTIAL_MASK = "••••••••••••";
+
+function canonicalUrl(value: string, options: CustomEndpointOptions): string | undefined {
+  try { return validateCustomOpenAICompatibleBaseUrl(value, options); }
+  catch { return undefined; }
+}
 
 function firstModel(provider: DesktopOnboardingProvider | undefined): string {
   return provider?.fallbackModelIds[0] ?? "";
@@ -48,9 +57,9 @@ function initialProviderId(
   return directProviders[0]?.id ?? additionalProviders[0]?.id ?? "";
 }
 
-function probeFeedback(report: DesktopModelProbe): ConnectionFeedback {
+function probeFeedback(report: DesktopModelProbe, noAuth = false): ConnectionFeedback {
   if (report.status === "ready") {
-    return { status: "ready", message: "连接成功，API Key 已安全保存。" };
+    return { status: "ready", message: noAuth ? "连接成功，此端点不使用 API Key。" : "连接成功，API Key 已安全保存。" };
   }
   if (report.status === "limited") {
     return {
@@ -83,6 +92,7 @@ export function ProviderSetup({
   latestProbe,
   busy,
   onDiscoverModels,
+  onCustomCredentialStatus,
   onTestModel,
   onForgetCredential,
   onDraftValidityChange,
@@ -105,6 +115,8 @@ export function ProviderSetup({
   const [modelId, setModelId] = useState("");
   const [reasoningEffort, setReasoningEffort] = useState("");
   const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const [customOptions, setCustomOptions] = useState<CustomEndpointOptions>({});
+  const [endpointStatus, setEndpointStatus] = useState<{ url: string; status: DesktopOnboardingProvider["credentialStatus"] }>();
   const [discoveredModels, setDiscoveredModels] = useState<readonly DesktopModelOption[] | undefined>();
   const [scanningModels, setScanningModels] = useState(false);
   const [discoveryFeedback, setDiscoveryFeedback] = useState<string>();
@@ -115,7 +127,7 @@ export function ProviderSetup({
   discoverCallback.current = onDiscoverModels;
   const [testingConnection, setTestingConnection] = useState(false);
   const [connectionFeedback, setConnectionFeedback] = useState<ConnectionFeedback | undefined>(
-    () => shouldShowPersistedProbe(latestProbe, activeModel) ? probeFeedback(latestProbe) : undefined,
+    () => shouldShowPersistedProbe(latestProbe, activeModel) ? probeFeedback(latestProbe, activeModel?.noAuth) : undefined,
   );
   const synchronizedActiveModel = useRef<string | undefined>(undefined);
   const synchronizedProviderId = useRef(providerId);
@@ -132,6 +144,7 @@ export function ProviderSetup({
       activeModel.modelId,
       activeModel.reasoningEffort ?? "",
       activeModel.customBaseUrl ?? "",
+      ...CUSTOM_OPTION_KEYS.map(key => activeModel[key]),
       activeModel.capability,
     ].join("\0");
     if (synchronizedActiveModel.current === signature) return;
@@ -140,6 +153,8 @@ export function ProviderSetup({
     setModelId(activeModel.modelId);
     setReasoningEffort(activeModel.reasoningEffort ?? "");
     setCustomBaseUrl(activeModel.customBaseUrl ?? "");
+    setCustomOptions(customEndpointOptions(activeModel.providerId, activeModel));
+    setApiKey("");
     setDiscoveredModels(undefined);
   }, [activeModel, providers]);
 
@@ -149,7 +164,9 @@ export function ProviderSetup({
     synchronizedProviderId.current = selectedProvider.id;
     const savedModel = activeModel?.providerId === selectedProvider.id ? activeModel : undefined;
     setModelId(savedModel?.modelId ?? firstModel(selectedProvider));
-    setReasoningEffort(savedModel?.reasoningEffort ?? selectedProvider.efforts[0] ?? "");
+    setReasoningEffort(savedModel?.reasoningEffort ?? (selectedProvider.allowCustomBaseUrl ? "" : selectedProvider.efforts[0]) ?? "");
+    setCustomBaseUrl(savedModel?.customBaseUrl ?? "");
+    setCustomOptions(savedModel ? customEndpointOptions(savedModel.providerId, savedModel) : {});
     setDiscoveredModels(undefined);
     setApiKey("");
     if (providerChanged) setConnectionFeedback(undefined);
@@ -160,11 +177,30 @@ export function ProviderSetup({
   const modelOptions = modelId !== "" && !listedModelOptions.some((model) => model.id === modelId)
     ? [{ id: modelId, displayName: modelId }, ...listedModelOptions]
     : listedModelOptions;
-  const formLocked = busy || testingConnection || scanningModels;
+  const custom = selectedProvider?.allowCustomBaseUrl === true;
+  const draftUrl = custom ? canonicalUrl(customBaseUrl, customOptions) : undefined;
+  const activeEndpoint = custom && draftUrl !== undefined && activeModel?.providerId === selectedProvider?.id
+    && draftUrl === canonicalUrl(activeModel?.customBaseUrl ?? "", activeModel ?? {});
+  const statusFromActive = activeEndpoint && !activeModel?.noAuth;
+  const credentialStatus = !custom ? selectedProvider?.credentialStatus : customOptions.noAuth ? "missing"
+    : statusFromActive ? selectedProvider?.credentialStatus : endpointStatus?.url === draftUrl ? endpointStatus?.status : "missing";
+  const endpoint: DesktopEndpointRequest = { providerId: selectedProvider?.id ?? providerId,
+    ...(custom ? { customBaseUrl: draftUrl, ...customOptions } : {}) };
+  const endpointSignature = JSON.stringify(endpoint);
+  useEffect(() => {
+    if (!custom || !draftUrl || statusFromActive || customOptions.noAuth || !onCustomCredentialStatus) return;
+    let current = true;
+    const timer = setTimeout(() => {
+      void onCustomCredentialStatus(endpoint).then(result => {
+        if (current) setEndpointStatus({ url: draftUrl, status: result.ok ? result.value : "missing" });
+      }).catch(() => { if (current) setEndpointStatus(undefined); });
+    }, 200);
+    return () => { current = false; clearTimeout(timer); };
+  }, [endpointSignature, statusFromActive, onCustomCredentialStatus]);
+  const formLocked = busy || testingConnection || (scanningModels && !custom);
   const lockedRef = useRef(formLocked);
   lockedRef.current = formLocked;
-  const discoveryOrigin = JSON.stringify([selectedProvider?.id, apiKey, customBaseUrl,
-    selectedProvider?.credentialStatus]);
+  const discoveryOrigin = JSON.stringify([endpointSignature, apiKey, credentialStatus]);
 
   useLayoutEffect(() => {
     scanGeneration.current++;
@@ -177,14 +213,8 @@ export function ProviderSetup({
   }, [discoveryOrigin]);
 
   useEffect(() => {
-    if (selectedProvider === undefined
-      || (apiKey.trim() === "" && selectedProvider.credentialStatus !== "available")) return;
-    if (selectedProvider.allowCustomBaseUrl) {
-      try {
-        const url = new URL(customBaseUrl);
-        if (url.protocol !== "https:" && url.protocol !== "http:") return;
-      } catch { return; }
-    }
+    if (selectedProvider === undefined || (custom && !draftUrl)
+      || (!customOptions.noAuth && apiKey.trim() === "" && credentialStatus !== "available")) return;
     let timer: ReturnType<typeof setTimeout>;
     const attempt = () => {
       if (lastScanOrigin.current === discoveryOrigin) return;
@@ -199,7 +229,7 @@ export function ProviderSetup({
     && selectedProvider?.id === activeModel.providerId
     && modelId === activeModel.modelId
     && reasoningEffort === (activeModel.reasoningEffort ?? "")
-    && customBaseUrl.trim() === (activeModel.customBaseUrl ?? "").trim();
+    && (!custom || (activeEndpoint && CUSTOM_OPTION_KEYS.every(key => customOptions[key] === activeModel[key])));
 
   useEffect(() => {
     onDraftValidityChange?.(draftMatchesActive);
@@ -212,7 +242,7 @@ export function ProviderSetup({
   }
 
   async function discoverModels(): Promise<void> {
-    if (selectedProvider === undefined || scanningRef.current) return;
+    if (selectedProvider === undefined || scanningRef.current || (custom && !draftUrl)) return;
     const generation = ++scanGeneration.current;
     lastScanOrigin.current = discoveryOrigin;
     scanningRef.current = true;
@@ -220,9 +250,8 @@ export function ProviderSetup({
     setDiscoveryFeedback(undefined);
     try {
       const result = await discoverCallback.current({
-        providerId: selectedProvider.id,
-        ...(apiKey === "" ? {} : { apiKey }),
-        ...(selectedProvider.allowCustomBaseUrl && customBaseUrl !== "" ? { customBaseUrl } : {}),
+        ...endpoint,
+        ...(apiKey === "" || customOptions.noAuth ? {} : { apiKey }),
       });
       if (generation !== scanGeneration.current) return;
       if (!result.ok) {
@@ -259,11 +288,10 @@ export function ProviderSetup({
     setConnectionFeedback(undefined);
     try {
       const request: DesktopTestModelRequest = {
-        providerId: selectedProvider.id,
-        ...(apiKey === "" ? {} : { apiKey }),
+        ...endpoint,
+        ...(apiKey === "" || customOptions.noAuth ? {} : { apiKey }),
         modelId,
         ...(reasoningEffort === "" ? {} : { reasoningEffort }),
-        ...(selectedProvider.allowCustomBaseUrl && customBaseUrl !== "" ? { customBaseUrl } : {}),
       };
       const result = await onTestModel(request);
       if (!result.ok) {
@@ -278,7 +306,7 @@ export function ProviderSetup({
         });
         return;
       }
-      setConnectionFeedback(probeFeedback(result.value.report));
+      setConnectionFeedback(probeFeedback(result.value.report, customOptions.noAuth));
       if (result.value.report.status === "ready") {
         setApiKey("");
       }
@@ -294,16 +322,29 @@ export function ProviderSetup({
 
   async function forgetCredential(): Promise<void> {
     if (selectedProvider === undefined) return;
-    const result = await onForgetCredential(selectedProvider.id);
+    const result = await onForgetCredential(custom ? endpoint : selectedProvider.id);
     if (result.ok) {
       setApiKey("");
+      setEndpointStatus(undefined);
       setConnectionFeedback(undefined);
     }
   }
 
-  const configured = selectedProvider !== undefined && selectedProvider.credentialStatus !== "missing";
-  const credentialAvailable = selectedProvider?.credentialStatus === "available";
-  const canTest = selectedProvider !== undefined && modelId !== "" && !formLocked;
+  const configured = credentialStatus === "available" || credentialStatus === "needs_reentry";
+  const credentialAvailable = credentialStatus === "available";
+  const canTest = selectedProvider !== undefined && modelId !== "" && !formLocked && (!custom || Boolean(draftUrl));
+
+  function changeEndpoint(value: string): void {
+    if (!draftUrl || draftUrl !== canonicalUrl(value, customOptions)) setApiKey("");
+    setCustomBaseUrl(value);
+    setEndpointStatus(undefined);
+    setConnectionFeedback(undefined);
+  }
+
+  function changeOptions(options: CustomEndpointOptions): void {
+    setCustomOptions(options);
+    setConnectionFeedback(undefined);
+  }
 
   return (
     <section className="provider-setup" aria-label="模型设置">
@@ -369,22 +410,41 @@ export function ProviderSetup({
                 setConnectionFeedback(undefined);
               }}
               type="password"
-              disabled={formLocked}
+              disabled={formLocked || customOptions.noAuth}
             />
           </label>
 
           {selectedProvider.allowCustomBaseUrl ? (
-            <label className="field">
+            <><label className="field">
               <span>Base URL</span>
               <input
                 aria-label="Base URL"
                 autoComplete="off"
                 value={customBaseUrl}
                 placeholder="https://api.example.com/v1"
-                onChange={(event) => setCustomBaseUrl(event.target.value)}
+                onChange={(event) => changeEndpoint(event.target.value)}
                 disabled={formLocked}
               />
             </label>
+            <label className="field"><span>API 协议</span>
+              <select value={customOptions.apiFamily ?? "openai-chat"} disabled={formLocked} onChange={event =>
+                changeOptions({ ...customOptions, apiFamily: event.target.value === "openai-responses" ? "openai-responses" : undefined, outputTokenField: undefined })}>
+                <option value="openai-chat">openai-chat</option><option value="openai-responses">openai-responses</option>
+              </select>
+            </label>
+            <label className="field"><span>输出 Token 字段</span>
+              <select value={customOptions.apiFamily === "openai-responses" ? "max_output_tokens" : customOptions.outputTokenField ?? "max_completion_tokens"}
+                disabled={formLocked || customOptions.apiFamily === "openai-responses"} onChange={event =>
+                  changeOptions({ ...customOptions, outputTokenField: event.target.value === "max_tokens" ? "max_tokens" : undefined })}>
+                {customOptions.apiFamily === "openai-responses" ? <option>max_output_tokens</option> :
+                  <><option>max_completion_tokens</option><option>max_tokens</option></>}
+              </select>
+            </label>
+            <label><input type="checkbox" checked={customOptions.allowLanHttp ?? false} disabled={formLocked}
+              onChange={event => changeOptions({ ...customOptions, allowLanHttp: event.target.checked || undefined })} /> 允许内网 HTTP（RFC1918 或 .local）</label>
+            <label><input type="checkbox" checked={customOptions.noAuth ?? false} disabled={formLocked}
+              onChange={event => { setApiKey(""); changeOptions({ ...customOptions, noAuth: event.target.checked || undefined }); }} /> 本地端点不使用 API Key</label>
+            {customBaseUrl && !draftUrl ? <p className="inline-note">请使用 HTTPS 或本机回环地址；内网 HTTP 需显式允许，免密仅适用于本地或内网地址。</p> : null}</>
           ) : null}
 
           <div className="field model-field">
@@ -394,7 +454,7 @@ export function ProviderSetup({
                 {modelOptions.length === 0 ? <option value="">请选择模型</option> : null}
                 {modelOptions.map((model) => <option value={model.id} key={model.id}>{model.displayName}</option>)}
               </select>
-              <button className="quiet-button" type="button" onClick={() => { void discoverModels(); }} disabled={formLocked}>
+              <button className="quiet-button" type="button" onClick={() => { void discoverModels(); }} disabled={formLocked || scanningModels || (custom && !draftUrl)}>
                 {scanningModels ? "正在扫描…" : "刷新模型"}
               </button>
             </div>
@@ -419,6 +479,8 @@ export function ProviderSetup({
             <div className="field">
               <span>推理强度</span>
               <div className="effort-list" role="group" aria-label="推理强度">
+                {custom && <button type="button" aria-pressed={reasoningEffort === ""} disabled={formLocked}
+                  className={`effort-choice${reasoningEffort === "" ? " is-selected" : ""}`} onClick={() => setReasoningEffort("")}>不传</button>}
                 {selectedProvider.efforts.map((effort) => (
                   <button
                     className={`effort-choice${reasoningEffort === effort ? " is-selected" : ""}`}
@@ -444,7 +506,7 @@ export function ProviderSetup({
                 忘记此密钥
               </button>
             ) : null}
-            {activeModel?.providerId === selectedProvider.id ? <span className="model-status">当前已选择 {activeModel.modelId}</span> : null}
+            {activeModel?.providerId === selectedProvider.id && (!custom || activeEndpoint) ? <span className="model-status">当前已选择 {activeModel.modelId}</span> : null}
           </div>
           {connectionFeedback === undefined ? null : (
             <div className={`connection-feedback is-${connectionFeedback.status}`} role="status" aria-live="polite">

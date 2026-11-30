@@ -3,6 +3,8 @@ import type {
   DesktopChooseSourceRequest,
   DesktopConfirmSourceEncodingRequest,
   DesktopDiscoverModelsRequest,
+  DesktopEndpointRequest,
+  DesktopOnboardingProvider,
   DesktopDoctorReport,
   DesktopDiagnosticExportResult,
   DesktopExportDestination,
@@ -64,7 +66,8 @@ export interface FolioLoomDesktopApi {
   getOnboardingState(): Promise<DesktopResult<DesktopOnboardingState>>;
   discoverModels(request: DesktopDiscoverModelsRequest): Promise<DesktopResult<readonly DesktopModelOption[]>>;
   testModel(request: DesktopTestModelRequest): Promise<DesktopResult<DesktopTestModelResult>>;
-  forgetCredential(providerId: string): Promise<DesktopResult<DesktopOnboardingState>>;
+  customCredentialStatus(request: DesktopEndpointRequest): Promise<DesktopResult<DesktopOnboardingProvider["credentialStatus"]>>;
+  forgetCredential(target: string | DesktopEndpointRequest): Promise<DesktopResult<DesktopOnboardingState>>;
   startTrial(request: DesktopStartTrialRequest): Promise<DesktopResult<DesktopTrialResult>>;
   cancelTrial(): Promise<DesktopResult<void>>;
   onTrialProgress(listener: (progress: DesktopTrialProgress) => void): () => void;

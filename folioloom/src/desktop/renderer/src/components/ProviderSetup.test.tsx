@@ -1,4 +1,4 @@
-import {cleanup, render, screen, waitFor} from "@testing-library/react";
+import {act, cleanup, fireEvent, render, screen, waitFor} from "@testing-library/react";
 import {userEvent} from "@testing-library/user-event";
 import {afterEach, describe, expect, it, vi} from "vitest";
 import {ProviderSetup} from "./ProviderSetup.js";
@@ -15,6 +15,56 @@ function props(discover = vi.fn().mockResolvedValue({ok:true,value:[]})) {
 }
 
 describe("live model discovery", () => {
+  const custom = { ...provider, id: "openai-compatible", displayName: "自定义", allowCustomBaseUrl: true,
+    fallbackModelIds: [], efforts: ["low", "high"], allowManualModel: true };
+  const active = { providerId: custom.id, modelId: "manual", customBaseUrl: "http://localhost:8123/alpha/v1", capability: "ready" as const };
+
+  it("clears an edited key and saved mask on address change, and drops the old scan", async () => {
+    let finish!: (value: DesktopResult<readonly DesktopModelOption[]>) => void;
+    const discover = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValue({ ok: true, value: [] });
+    const callbacks = props(discover);
+    callbacks.onTestModel.mockResolvedValue({ ok: true, value: { report: { status: "ready" } } });
+    render(<ProviderSetup {...callbacks} providers={[custom]} activeModel={active}
+      onCustomCredentialStatus={vi.fn().mockResolvedValue({ ok: true, value: "missing" })} />);
+    const key = screen.getByLabelText("API Key") as HTMLInputElement;
+    expect(key.placeholder).toMatch(/•/);
+    fireEvent.change(key, { target: { value: "alpha-edited-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "刷新模型" }));
+    expect(discover).toHaveBeenCalledWith({ providerId: custom.id, customBaseUrl: active.customBaseUrl, apiKey: "alpha-edited-key" });
+    const beta = { providerId: custom.id, customBaseUrl: "http://localhost:8123/beta/v1" };
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: beta.customBaseUrl } });
+    expect(key.value).toBe("");
+    expect(key.placeholder).not.toMatch(/•/);
+    await act(async () => { finish({ ok: true, value: [{ id: "alpha-only", displayName: "alpha-only" }] }); });
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 900)));
+    expect(discover).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("option", { name: "alpha-only" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "刷新模型" }));
+    await waitFor(() => expect(discover).toHaveBeenLastCalledWith(beta));
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await waitFor(() => expect(callbacks.onTestModel).toHaveBeenCalledWith({ ...beta, modelId: "manual" }));
+  });
+
+  it("auto-scans the current local endpoint without a key and probes the selected Responses effort", async () => {
+    const callbacks = props();
+    callbacks.onTestModel.mockResolvedValue({ ok: true, value: { report: { status: "ready" } } });
+    render(<ProviderSetup {...callbacks} providers={[custom]} activeModel={active} />);
+    const key = screen.getByLabelText("API Key") as HTMLInputElement;
+    fireEvent.change(key, { target: { value: "never-send-this" } });
+    fireEvent.click(screen.getByLabelText(/本地端点不使用 API Key/));
+    fireEvent.change(screen.getByLabelText("API 协议"), { target: { value: "openai-responses" } });
+    fireEvent.click(screen.getByRole("button", { name: "low" }));
+    const endpoint = { providerId: custom.id, customBaseUrl: active.customBaseUrl, noAuth: true, apiFamily: "openai-responses" };
+    await waitFor(() => expect(callbacks.onDiscoverModels).toHaveBeenCalledWith(endpoint), { timeout: 2000 });
+    expect(key.value).toBe("");
+    expect(key.disabled).toBe(true);
+    expect((screen.getByLabelText("输出 Token 字段") as HTMLSelectElement).value).toBe("max_output_tokens");
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await waitFor(() => expect(callbacks.onTestModel).toHaveBeenCalledWith({ ...endpoint, modelId: "manual", reasoningEffort: "low" }));
+    expect(await screen.findByText(/连接成功，此端点不使用 API Key/)).toBeTruthy();
+  });
+
   it("rescans when returning to a provider after visiting one without credentials", async () => {
     const user = userEvent.setup();
     const discover=vi.fn().mockResolvedValue({ok:true,value:[

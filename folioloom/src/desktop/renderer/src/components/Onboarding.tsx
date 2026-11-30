@@ -2,6 +2,8 @@ import { useState, type JSX } from "react";
 
 import type {
   DesktopDiscoverModelsRequest,
+  DesktopEndpointRequest,
+  DesktopOnboardingProvider,
   DesktopError,
   DesktopModelOption,
   DesktopOnboardingState,
@@ -32,7 +34,8 @@ interface OnboardingProps {
   onConfirmSourceEncoding(encoding: DesktopSourceEncoding): Promise<void>;
   onDiscoverModels(request: DesktopDiscoverModelsRequest): Promise<DesktopResult<readonly DesktopModelOption[]>>;
   onTestModel(request: DesktopTestModelRequest): Promise<DesktopResult<DesktopTestModelResult>>;
-  onForgetCredential(providerId: string): Promise<DesktopResult<DesktopOnboardingState>>;
+  onCustomCredentialStatus?(request: DesktopEndpointRequest): Promise<DesktopResult<DesktopOnboardingProvider["credentialStatus"]>>;
+  onForgetCredential(target: string | DesktopEndpointRequest): Promise<DesktopResult<DesktopOnboardingState>>;
   onStartTrial(mode: DesktopTrialMode): Promise<void>;
   onCancelTrial(): Promise<void>;
   onCopyDiagnosticSummary(): void;
@@ -95,6 +98,7 @@ export function Onboarding({
   onChooseSource,
   onConfirmSourceEncoding,
   onDiscoverModels,
+  onCustomCredentialStatus,
   onTestModel,
   onForgetCredential,
   onStartTrial,
@@ -135,7 +139,7 @@ export function Onboarding({
     ? undefined
     : onboarding.providers.find((provider) => provider.id === onboarding.activeModel?.providerId);
   const qualityEffort = onboarding.activeModel?.reasoningEffort;
-  const fastEffort = lowestLegalFastEffort(activeProvider?.efforts ?? []);
+  const fastEffort = activeProvider?.allowCustomBaseUrl ? qualityEffort : lowestLegalFastEffort(activeProvider?.efforts ?? []);
   const errorPanel = operationError === undefined ? null : (
     <section className="operation-error" role="status">
       <p>{redactTechnicalDetails(operationError.message)}</p>
@@ -255,6 +259,7 @@ export function Onboarding({
               latestProbe={onboarding.latestProbe}
               busy={busyAction !== undefined}
               onDiscoverModels={onDiscoverModels}
+              onCustomCredentialStatus={onCustomCredentialStatus}
               onTestModel={onTestModel}
               onForgetCredential={onForgetCredential}
               onDraftValidityChange={setModelDraftMatchesActive}

@@ -1,10 +1,25 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { CUSTOM_OPTION_KEYS, validateCustomOpenAICompatibleBaseUrl } from "../providers/custom-endpoint.js";
+import type { CustomEndpointOptions } from "../providers/types.js";
 
 const CREDENTIALS_SCHEMA = "folioloom-desktop-credentials-1";
 const SESSION_ONLY_MESSAGE = "安全存储不可用；关闭应用后需要重新输入 API Key。";
 const ENCRYPTED_MESSAGE = "API Key 已由系统安全存储加密保存。";
+const CUSTOM_PROVIDER = "openai-compatible";
+const CUSTOM_SLOT_PREFIX = "openai-compatible.endpoint.";
+
+type CredentialTarget = CustomEndpointOptions & { providerId: string; customBaseUrl?: string };
+
+function credentialSlot(target: string | CredentialTarget): string {
+  const providerId = validatedProviderId(typeof target === "string" ? target : target.providerId);
+  if (providerId.startsWith(CUSTOM_SLOT_PREFIX)) throw new TypeError("Reserved credential slot");
+  if (providerId !== CUSTOM_PROVIDER) return providerId;
+  if (typeof target === "string") throw new TypeError("Custom credential requires an endpoint");
+  const url = validateCustomOpenAICompatibleBaseUrl(target.customBaseUrl ?? "", target);
+  return CUSTOM_SLOT_PREFIX + createHash("sha256").update(url).digest("hex");
+}
 
 export type DesktopCredentialPersistence = "encrypted" | "session";
 
@@ -113,7 +128,7 @@ function credentialFile(value: unknown): CredentialFile | undefined {
 export class DesktopCredentialStore {
   readonly #path: string;
   readonly #secretBox: DesktopSecretBox;
-  readonly #sessionCredentials = new Map<string, string>();
+  readonly #sessionCredentials = new Map<string, { credential: string; persistence: DesktopCredentialPersistence }>();
   readonly #knownProviderIds = new Set<string>();
   readonly #needsReentry = new Set<string>();
 
@@ -122,14 +137,30 @@ export class DesktopCredentialStore {
     this.#secretBox = options.secretBox;
   }
 
-  save(providerIdInput: string, credentialInput: string): DesktopCredentialSaveResult {
-    const providerId = validatedProviderId(providerIdInput);
+  migrateLegacyCustomCredential(active?: CredentialTarget): void {
+    const credentials = this.#readEncryptedCredentials();
+    const legacy = credentials[CUSTOM_PROVIDER];
+    if (legacy === undefined) return;
+    if (active?.providerId === CUSTOM_PROVIDER && CUSTOM_OPTION_KEYS.every(key => active[key] === undefined)
+      && !Object.keys(credentials).some(key => key.startsWith(CUSTOM_SLOT_PREFIX))) {
+      let slot: string | undefined;
+      try { slot = credentialSlot(active); } catch { slot = undefined; }
+      if (slot) credentials[slot] ??= legacy;
+    }
+    delete credentials[CUSTOM_PROVIDER];
+    this.#writeEncryptedCredentials(credentials);
+  }
+
+  save(target: string | CredentialTarget, credentialInput: string): DesktopCredentialSaveResult {
+    if (typeof target !== "string" && target.noAuth) throw new TypeError("Unauthenticated endpoint cannot save a credential");
+    const providerId = credentialSlot(target);
     const credential = validatedCredential(credentialInput);
     this.#knownProviderIds.add(providerId);
     this.#needsReentry.delete(providerId);
 
     if (!this.#encryptionAvailable()) {
-      this.#sessionCredentials.set(providerId, credential);
+      if (providerId.startsWith(CUSTOM_SLOT_PREFIX)) this.forget(target);
+      this.#sessionCredentials.set(providerId, { credential, persistence: "session" });
       return { persistence: "session", message: SESSION_ONLY_MESSAGE };
     }
 
@@ -141,20 +172,34 @@ export class DesktopCredentialStore {
     } catch {
       throw new Error("无法使用系统安全存储保存 API Key，请检查系统设置后重试。");
     }
-    this.#sessionCredentials.set(providerId, credential);
+    this.#sessionCredentials.set(providerId, { credential, persistence: "encrypted" });
     return { persistence: "encrypted", message: ENCRYPTED_MESSAGE };
   }
 
-  read(providerIdInput: string): DesktopCredentialReadResult {
-    const providerId = validatedProviderId(providerIdInput);
+  describeCustom(target: CredentialTarget): DesktopCredentialSummary {
+    const providerId = target.providerId;
+    if (providerId !== CUSTOM_PROVIDER) throw new TypeError("Expected a custom endpoint");
+    if (target.noAuth) return { providerId, status: "missing" };
+    const slot = credentialSlot(target);
+    const cached = this.#sessionCredentials.get(slot);
+    const encrypted = this.#encryptionAvailable();
+    if (cached) return { providerId, status: "available", persistence: encrypted ? cached.persistence : "session" };
+    if (this.#needsReentry.has(slot)) return { providerId, status: "needs_reentry", persistence: "encrypted" };
+    if (encrypted && Object.hasOwn(this.#readEncryptedCredentials(), slot)) return { providerId, status: "available", persistence: "encrypted" };
+    return { providerId, status: "missing" };
+  }
+
+  read(target: string | CredentialTarget): DesktopCredentialReadResult {
+    if (typeof target !== "string" && target.noAuth) return { status: "missing" };
+    const providerId = credentialSlot(target);
     this.#knownProviderIds.add(providerId);
 
     const sessionCredential = this.#sessionCredentials.get(providerId);
     if (sessionCredential !== undefined) {
       return {
         status: "available",
-        credential: sessionCredential,
-        persistence: this.#encryptionAvailable() ? "encrypted" : "session",
+        credential: sessionCredential.credential,
+        persistence: this.#encryptionAvailable() ? sessionCredential.persistence : "session",
       };
     }
     if (this.#needsReentry.has(providerId)) {
@@ -170,7 +215,7 @@ export class DesktopCredentialStore {
     }
     try {
       const credential = validatedCredential(this.#secretBox.decryptString(Buffer.from(ciphertext, "base64")));
-      this.#sessionCredentials.set(providerId, credential);
+      this.#sessionCredentials.set(providerId, { credential, persistence: "encrypted" });
       return { status: "available", credential, persistence: "encrypted" };
     } catch {
       this.#needsReentry.add(providerId);
@@ -178,8 +223,8 @@ export class DesktopCredentialStore {
     }
   }
 
-  forget(providerIdInput: string): void {
-    const providerId = validatedProviderId(providerIdInput);
+  forget(target: string | CredentialTarget): void {
+    const providerId = credentialSlot(target);
     this.#knownProviderIds.add(providerId);
     this.#sessionCredentials.delete(providerId);
     this.#needsReentry.delete(providerId);
@@ -192,7 +237,7 @@ export class DesktopCredentialStore {
     this.#writeEncryptedCredentials(credentials);
   }
 
-  snapshot(): DesktopCredentialStoreSnapshot {
+  snapshot(active?: CredentialTarget): DesktopCredentialStoreSnapshot {
     const providerIds = new Set(this.#knownProviderIds);
     if (this.#encryptionAvailable()) {
       for (const providerId of Object.keys(this.#readEncryptedCredentials())) {
@@ -200,6 +245,7 @@ export class DesktopCredentialStore {
       }
     }
     const credentials = [...providerIds]
+      .filter(id => id !== CUSTOM_PROVIDER && !id.startsWith(CUSTOM_SLOT_PREFIX))
       .sort((left, right) => left.localeCompare(right))
       .map((providerId): DesktopCredentialSummary => {
         const result = this.read(providerId);
@@ -220,6 +266,9 @@ export class DesktopCredentialStore {
             return { providerId, status: "missing" };
         }
       });
+    if (active?.providerId === CUSTOM_PROVIDER && !active.noAuth) {
+      credentials.push(this.describeCustom(active));
+    }
     const persistence = this.#encryptionAvailable() ? "encrypted" : "session";
     return {
       persistence,

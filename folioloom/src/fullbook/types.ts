@@ -1,13 +1,12 @@
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
 
-import type { ProviderEffort } from "../providers/types.js";
+import type { ProviderEffort, ProviderModel } from "../providers/types.js";
 
 export type TranslationRunMode = "quality" | "fast";
 export type TranslationExecutionPolicy = "codex-file-v1";
 
 export interface TranslationRuntime {
-  model: Model<Api>;
+  model: ProviderModel;
   streamFn: StreamFn;
   /** Provider-facing label retained for diagnostics and durable run metadata. */
   effort?: ProviderEffort;

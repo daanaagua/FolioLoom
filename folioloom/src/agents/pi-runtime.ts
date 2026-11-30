@@ -523,7 +523,9 @@ function configuredRuntime(config: PilotModelConfig, providerId: ProviderId = co
   const definition = providerRegistry.get(providerId);
   return createProviderRuntime({
     providerId, modelId: config.model,
-    ...(definition.capabilities.efforts.length ? {reasoningEffort: config.reasoningEffort as ProviderEffort} : {}),
+    ...(definition.capabilities.efforts.length || (definition.allowCustomBaseUrl && config.reasoningEffort !== "off")
+      ? {reasoningEffort: config.reasoningEffort as ProviderEffort} : {}),
+    ...config.customOptions,
     ...(definition.allowCustomBaseUrl ? {customBaseUrl: config.baseUrl} : {}),
   }, config.apiKeyForRuntime(), {trustedBaseUrl: config.baseUrl, timeoutMs: config.timeoutMs});
 }

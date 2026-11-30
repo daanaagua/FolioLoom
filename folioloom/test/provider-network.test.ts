@@ -356,7 +356,7 @@ test("preflight and native generation use the same configured proxy while loopba
     const originPort = origin.address().port, proxyPort = proxy.address().port;
     proxy.on('connect',(req, downstream, head) => {
       tunnels++; sockets.add(downstream);
-      assert.equal(req.url,'provider.invalid:' + originPort);
+      assert.equal(req.url,'provider.local:' + originPort);
       const upstream = net.connect(originPort,'127.0.0.1',()=>{
         downstream.write('HTTP/1.1 200 Connection Established\\r\\n\\r\\n');
         if(head.length)upstream.write(head); downstream.pipe(upstream).pipe(downstream);
@@ -370,8 +370,7 @@ test("preflight and native generation use the same configured proxy while loopba
       const {createProviderRuntime}=await import('./src/providers/runtime.ts');
       const {providerFetch}=await import('./src/providers/network.ts');
       const runtime=createProviderRuntime({providerId:'openai-compatible',modelId:'fixture',
-        customBaseUrl:'http://localhost:' + originPort + '/v1'},'fixture-secret',
-        {trustedBaseUrl:'http://provider.invalid:' + originPort + '/v1'});
+        customBaseUrl:'http://provider.local:' + originPort + '/v1',allowLanHttp:true},'fixture-secret');
       await runtime.preflight();
       const stream=await runtime.streamFn(runtime.model,{messages:[{role:'user',content:'fixture',timestamp:0}]});
       const response=await stream.result();

@@ -1,4 +1,5 @@
 import { ProviderRegistry, providerRegistry } from "./registry.js";
+import { authorizationHeaders, endpointCredential } from "./custom-endpoint.js";
 import { providerWirePolicy, type ProviderWirePolicy } from "./wire-policy.js";
 import { providerFetch, providerNetworkError } from "./network.js";
 import type {
@@ -314,7 +315,7 @@ async function postStream(
       response = await fetcher(url, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${credential}`,
+          ...authorizationHeaders(credential),
           "content-type": "application/json",
           Accept: "text/event-stream",
         },
@@ -495,7 +496,10 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
   const resolved = registry.resolve(request.profile);
   const policy = providerWirePolicy(resolved);
   const checks = initialChecks();
-  const fetcher = request.fetch ?? providerFetch;
+  const credential = endpointCredential(resolved.profile, request.credential);
+  const transport = request.fetch ?? providerFetch;
+  const fetcher: FetchLike = resolved.definition.allowCustomBaseUrl
+    ? (input, init) => transport(input, { ...init, redirect: "error" }) : transport;
   const timeout = timeoutMs(request.timeoutMs);
   const deadline = Date.now() + timeout;
   const isResponses = policy.apiFamily === "openai-responses";
@@ -524,7 +528,7 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
       await postStream(
         endpoint(resolved),
         firstBody(outputTokens),
-        request.credential,
+        credential,
         fetcher,
         remainingTimeoutMs(deadline),
         (event) => {
@@ -552,7 +556,7 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
     await postStream(
       endpoint(resolved),
       firstBody(outputTokens),
-      request.credential,
+      credential,
       fetcher,
       remainingTimeoutMs(deadline),
       (event) => consumeChatEvent(event, collector),
@@ -609,7 +613,7 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
       await postStream(
         endpoint(resolved),
         secondResponsesRequest(resolved, policy, first, toolCall, outputTokens),
-        request.credential,
+        credential,
         fetcher,
         remainingTimeoutMs(deadline),
         (event) => consumeResponsesEvent(event, collector),
@@ -630,7 +634,7 @@ export async function probeProviderCapabilities(request: ProviderCapabilityProbe
     await postStream(
       endpoint(resolved),
       secondChatRequest(resolved, policy, first, toolCall, outputTokens),
-      request.credential,
+      credential,
       fetcher,
       remainingTimeoutMs(deadline),
       (event) => consumeChatEvent(event, collector),

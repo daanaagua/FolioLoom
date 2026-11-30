@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 
 import { configuredProviderId, providerRegistry } from "./providers/registry.js";
-import type { ProviderEffort } from "./providers/types.js";
+import { CUSTOM_EFFORTS, customEndpointOptions, validateCustomOpenAICompatibleBaseUrl } from "./providers/custom-endpoint.js";
+import type { CustomEndpointOptions, ProviderEffort } from "./providers/types.js";
 
 const PROVIDER_EFFORTS: readonly ProviderEffort[] = [
   "off",
@@ -22,6 +23,7 @@ export interface PilotModelConfig {
   readonly baseUrl: string;
   readonly timeoutMs: number;
   readonly reasoningEffort: string;
+  readonly customOptions?: CustomEndpointOptions;
   apiKeyForRuntime(): string;
   toJSON(): Record<string, unknown>;
 }
@@ -29,6 +31,10 @@ export interface PilotModelConfig {
 interface RawProviderConfig {
   api_key?: unknown;
   base_url?: unknown;
+  api_family?: unknown;
+  output_token_field?: unknown;
+  allow_lan_http?: unknown;
+  no_auth?: unknown;
   timeout?: unknown;
   models?: Record<string, unknown>;
   request_options?: Record<string, { reasoning_effort?: unknown }>;
@@ -60,6 +66,7 @@ class LoadedPilotModelConfig implements PilotModelConfig {
     public readonly timeoutMs: number,
     public readonly reasoningEffort: ProviderEffort,
     private readonly apiKey: string,
+    public readonly customOptions?: CustomEndpointOptions,
   ) {}
 
   public apiKeyForRuntime(): string {
@@ -74,6 +81,7 @@ class LoadedPilotModelConfig implements PilotModelConfig {
       timeoutMs: this.timeoutMs,
       reasoningEffort: this.reasoningEffort,
       apiKeyConfigured: this.apiKey.length > 0,
+      ...this.customOptions,
     };
   }
 }
@@ -111,20 +119,30 @@ export function loadPilotConfig(
   }
 
   const runtimeProvider = options.legacyDeepSeek ? "deepseek" : provider;
-  const efforts = providerRegistry.get(configuredProviderId(runtimeProvider)).capabilities.efforts;
+  const providerId = configuredProviderId(runtimeProvider);
+  const custom = customEndpointOptions(providerId, {
+    apiFamily: providerConfig.api_family, outputTokenField: providerConfig.output_token_field,
+    allowLanHttp: providerConfig.allow_lan_http, noAuth: providerConfig.no_auth,
+  });
+  const baseUrl = requireText(providerConfig.base_url, `llm.providers.${provider}.base_url`);
+  validateCustomOpenAICompatibleBaseUrl(baseUrl, custom);
+  const efforts = providerRegistry.get(providerId).capabilities.efforts;
   const defaultEffort = efforts.includes("high") ? "high" : efforts.includes("on") ? "on" : "off";
+  const effort = requireReasoningEffort(providerConfig.request_options?.[role]?.reasoning_effort ?? defaultEffort,
+    `request_options.${role}.reasoning_effort`);
+  if (providerId === "openai-compatible" && effort !== "off" && !CUSTOM_EFFORTS.includes(effort)) {
+    throw new TypeError(`Unsupported custom reasoning effort: ${effort}`);
+  }
   return new LoadedPilotModelConfig(
     runtimeProvider,
     requireText(providerConfig.models?.[role], `model role ${role}`),
-    requireText(providerConfig.base_url, `llm.providers.${provider}.base_url`),
+    baseUrl,
     timeoutSeconds * 1000,
-    requireReasoningEffort(
-      providerConfig.request_options?.[role]?.reasoning_effort ?? defaultEffort,
-      `request_options.${role}.reasoning_effort`,
-    ),
-    options.apiKeyOverride !== undefined ? requireText(options.apiKeyOverride, "apiKeyOverride")
+    effort,
+    custom.noAuth ? "" : options.apiKeyOverride !== undefined ? requireText(options.apiKeyOverride, "apiKeyOverride")
       : options.openCodeAuthPath ? loadOpenCodeApiKey(options.openCodeAuthPath, provider)
       : requireText(providerConfig.api_key, `llm.providers.${provider}.api_key`),
+    Object.keys(custom).length ? custom : undefined,
   );
 }
 
@@ -144,6 +162,7 @@ export function withReasoningEffort(
     config.timeoutMs,
     requireReasoningEffort(reasoningEffort, "reasoningEffort"),
     config.apiKeyForRuntime(),
+    config.customOptions,
   );
 }
 

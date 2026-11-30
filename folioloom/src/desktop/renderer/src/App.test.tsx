@@ -199,6 +199,7 @@ function createApi(overrides: Partial<FolioLoomDesktopApi> = {}): FolioLoomDeskt
     confirmSourceEncoding: vi.fn().mockResolvedValue(failure("DESKTOP_INPUT_INVALID", "编码确认已失效")),
     getOnboardingState: vi.fn().mockResolvedValue(ok(emptyOnboarding)),
     discoverModels: vi.fn().mockResolvedValue(ok([])),
+    customCredentialStatus: vi.fn().mockResolvedValue(ok("missing")),
     testModel: vi.fn().mockResolvedValue(ok(testResult())),
     forgetCredential: vi.fn().mockResolvedValue(ok(emptyOnboarding)),
     startTrial: vi.fn().mockResolvedValue(failure("DESKTOP_TRIAL_NOT_READY", "试译尚未准备好")),

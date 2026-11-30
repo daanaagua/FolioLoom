@@ -1,4 +1,5 @@
 import type { StreamFn } from "@earendil-works/pi-agent-core";
+import { authorizationHeaders } from "./custom-endpoint.js";
 import { providerFetch, ProviderNetworkError, providerNetworkError, type ProviderTlsCompatibility } from "./network.js";
 
 export interface ProviderConnectionReport {
@@ -28,7 +29,7 @@ export function createProviderPreflight(baseUrl: string, credential: string, tim
     const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 15_000));
     try {
       const response = await providerFetch(`${baseUrl.replace(/\/$/u, "")}/models`, {
-        method: "GET", headers: { Authorization: `Bearer ${credential}` }, redirect: "error",
+        method: "GET", headers: authorizationHeaders(credential), redirect: "error",
         signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       }, tlsCompatibility);
       await response.body?.cancel();

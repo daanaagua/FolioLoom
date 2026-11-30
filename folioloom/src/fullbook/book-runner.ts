@@ -303,6 +303,7 @@ function runMetadataWithLanguageProfile(
         mode: runtimeSet.mode,
         primary: {
           modelId: runtimeSet.primary.model.id,
+          ...(runtimeSet.primary.model.customOptions ? { customOptions: runtimeSet.primary.model.customOptions } : {}),
           ...(runtimeSet.primary.effort === undefined
             ? {}
             : { effort: runtimeSet.primary.effort }),
@@ -315,6 +316,7 @@ function runMetadataWithLanguageProfile(
         },
         escalation: {
           modelId: runtimeSet.escalation.model.id,
+          ...(runtimeSet.escalation.model.customOptions ? { customOptions: runtimeSet.escalation.model.customOptions } : {}),
           ...(runtimeSet.escalation.effort === undefined
             ? {}
             : { effort: runtimeSet.escalation.effort }),

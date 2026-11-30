@@ -72,6 +72,7 @@ import type {
   DesktopSourceReadyResult,
 } from "../desktop-source-service.js";
 import type { ProviderEffort, ProviderId } from "../../providers/types.js";
+import { CUSTOM_OPTION_KEYS, customEndpointOptions } from "../../providers/custom-endpoint.js";
 import {
   validateKnowledgeCommand,
   type KnowledgeObjectType,
@@ -89,6 +90,7 @@ export const DESKTOP_IPC_CHANNELS = [
   "folioloom:confirm-source-encoding",
   "folioloom:onboarding-state",
   "folioloom:discover-models",
+  "folioloom:custom-credential-status",
   "folioloom:test-model",
   "folioloom:forget-credential",
   "folioloom:start-trial",
@@ -189,12 +191,7 @@ export interface DesktopIpcSourceService {
 
 export interface DesktopIpcModelSnapshot {
   providers: readonly DesktopOnboardingProvider[];
-  activeModelProfile?: {
-    providerId: string;
-    modelId: string;
-    reasoningEffort?: string;
-    customBaseUrl?: string;
-  };
+  activeModelProfile?: Omit<DesktopModelSummary, "capability">;
   latestProbe?: DesktopModelProbe;
 }
 
@@ -207,7 +204,8 @@ export interface DesktopIpcModelService {
   snapshot(): DesktopIpcModelSnapshot;
   discoverModels(request: ServiceDiscoverModelsRequest): Promise<readonly { id: string; displayName: string; source?: "live" | "fallback" }[]>;
   testAndSave(request: ServiceTestModelRequest): Promise<DesktopIpcModelTestResult>;
-  forgetCredential(providerId: ProviderId): void;
+  customCredentialStatus(request: ServiceDiscoverModelsRequest): DesktopOnboardingProvider["credentialStatus"];
+  forgetCredential(providerId: ProviderId, endpoint?: ServiceDiscoverModelsRequest): void;
 }
 
 export interface DesktopIpcTrialService {
@@ -1006,16 +1004,18 @@ function requiredProviderId(value: unknown): ProviderId {
   return providerId as ProviderId;
 }
 
-function discoverModelsRequest(value: unknown): ServiceDiscoverModelsRequest {
-  const record = exactRecord(value, "discover-models payload", ["providerId", "apiKey", "customBaseUrl"]);
+function endpointRequest(record: Record<string, unknown>): ServiceDiscoverModelsRequest {
   const providerId = requiredProviderId(record.providerId);
-  const apiKey = optionalText(record.apiKey, "apiKey");
   const customBaseUrl = optionalText(record.customBaseUrl, "customBaseUrl");
-  return {
-    providerId,
-    ...(apiKey === undefined ? {} : { apiKey }),
-    ...(customBaseUrl === undefined ? {} : { customBaseUrl }),
-  };
+  try {
+    return { providerId, ...customEndpointOptions(providerId, record), ...(customBaseUrl === undefined ? {} : { customBaseUrl }) };
+  } catch { return inputError("Invalid custom endpoint options"); }
+}
+
+function discoverModelsRequest(value: unknown): ServiceDiscoverModelsRequest {
+  const record = exactRecord(value, "discover-models payload", ["providerId", "apiKey", "customBaseUrl", ...CUSTOM_OPTION_KEYS]);
+  const apiKey = optionalText(record.apiKey, "apiKey");
+  return { ...endpointRequest(record), ...(apiKey === undefined ? {} : { apiKey }) };
 }
 
 function testModelRequest(value: unknown): ServiceTestModelRequest {
@@ -1025,18 +1025,16 @@ function testModelRequest(value: unknown): ServiceTestModelRequest {
     "modelId",
     "reasoningEffort",
     "customBaseUrl",
+    ...CUSTOM_OPTION_KEYS,
   ]);
-  const providerId = requiredProviderId(record.providerId);
   const apiKey = optionalText(record.apiKey, "apiKey");
   const modelId = requiredText(record.modelId, "modelId");
   const reasoningEffort = optionalText(record.reasoningEffort, "reasoningEffort");
-  const customBaseUrl = optionalText(record.customBaseUrl, "customBaseUrl");
   return {
-    providerId,
+    ...endpointRequest(record),
     modelId,
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(reasoningEffort === undefined ? {} : { reasoningEffort: reasoningEffort as ProviderEffort }),
-    ...(customBaseUrl === undefined ? {} : { customBaseUrl }),
   };
 }
 
@@ -1160,7 +1158,7 @@ function onboardingState(
   // from the separately persisted ready profile. Credential availability is
   // the durable fact that the saved profile remains runnable.
   const capability: DesktopModelSummary["capability"] = profile !== undefined
-    && provider?.credentialStatus === "available"
+    && (provider?.credentialStatus === "available" || (provider?.allowCustomBaseUrl && profile.noAuth === true))
     ? "ready"
     : "unverified";
   const activeModel = profile === undefined
@@ -1171,7 +1169,7 @@ function onboardingState(
       ...(profile.reasoningEffort === undefined ? {} : { reasoningEffort: profile.reasoningEffort }),
       // Only the explicitly configured custom endpoint can return to the renderer.
       ...(provider?.allowCustomBaseUrl === true && profile.customBaseUrl !== undefined
-        ? { customBaseUrl: profile.customBaseUrl }
+        ? { customBaseUrl: profile.customBaseUrl, ...customEndpointOptions(profile.providerId, profile) }
         : {}),
       capability,
     };
@@ -1406,6 +1404,11 @@ export function registerDesktopIpc(dependencies: DesktopIpcDependencies): void {
     return ok(value);
   }));
 
+  handleTrusted("folioloom:custom-credential-status", async (_event, ...args) => resultFrom(() => {
+    const record = exactRecord(oneArgument(args, "custom-credential-status"), "custom endpoint", ["providerId", "customBaseUrl", ...CUSTOM_OPTION_KEYS]);
+    return ok(dependencies.modelService.customCredentialStatus(endpointRequest(record)));
+  }));
+
   handleTrusted("folioloom:test-model", async (_event, ...args) => resultFrom(async () => {
     const request = testModelRequest(oneArgument(args, "test-model"));
     const tested = await dependencies.modelService.testAndSave(request);
@@ -1425,8 +1428,13 @@ export function registerDesktopIpc(dependencies: DesktopIpcDependencies): void {
   }));
 
   handleTrusted("folioloom:forget-credential", async (_event, ...args) => resultFrom(() => {
-    const providerId = requiredProviderId(oneArgument(args, "forget-credential"));
-    dependencies.modelService.forgetCredential(providerId);
+    const target = oneArgument(args, "forget-credential");
+    if (typeof target === "string") dependencies.modelService.forgetCredential(requiredProviderId(target));
+    else {
+      const endpoint = endpointRequest(exactRecord(target, "custom endpoint", ["providerId", "customBaseUrl", ...CUSTOM_OPTION_KEYS]));
+      if (endpoint.providerId !== "openai-compatible" || !endpoint.customBaseUrl) return inputError("Expected a custom endpoint");
+      dependencies.modelService.forgetCredential(endpoint.providerId, endpoint);
+    }
     return currentOnboarding();
   }));
 

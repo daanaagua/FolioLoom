@@ -326,6 +326,7 @@ function registerFixtureHandlers(options: IpcFixtureOptions = {}): IpcFixture {
     },
     modelService: {
       snapshot: modelSnapshot,
+      customCredentialStatus: () => "missing",
       async discoverModels(request) {
         discoveries.push(request);
         return [{ id: "deepseek-v4-flash", displayName: "DeepSeek V4 Flash" }];
@@ -659,6 +660,7 @@ test("IPC only registers the desktop allowlist", () => {
       "folioloom:choose-export-directory",
       "folioloom:choose-store",
       "folioloom:discover-models",
+      "folioloom:custom-credential-status",
       "folioloom:doctor",
       "folioloom:forget-credential",
       "folioloom:fullbook-state",
@@ -1335,6 +1337,12 @@ test("model IPC validates exact payloads before reaching services", async () => 
     assert.equal(malformedTest.ok, false);
     assert.equal(malformedDiscovery.ok, false);
     assert.equal(malformedForget.ok, false);
+    for (const fields of [{ noAuth: true }, { apiFamily: "openai-responses" }, { allowLanHttp: "yes" }]) {
+      const rejected = await handler(fixture, "folioloom:test-model")(fixture.trustedEvent, {
+        providerId: "deepseek", modelId: "deepseek-flash", ...fields,
+      }) as DesktopResult<unknown>;
+      assert.equal(rejected.ok, false);
+    }
     assert.equal(fixture.modelCalls.tests.length, 0);
     assert.equal(fixture.modelCalls.discoveries.length, 0);
     assert.equal(fixture.modelCalls.forgotten.length, 0);
@@ -1346,6 +1354,13 @@ test("model IPC validates exact payloads before reaching services", async () => 
 test("discover-models and forget-credential use fixed operations only", async () => {
   const fixture = registerFixtureHandlers();
   try {
+    const custom = { providerId: "openai-compatible", customBaseUrl: "http://inference.local/v1", apiFamily: "openai-responses",
+      outputTokenField: "max_output_tokens", noAuth: true, allowLanHttp: true };
+    const customProbe = await handler(fixture, "folioloom:test-model")(fixture.trustedEvent, {
+      ...custom, modelId: "manual", reasoningEffort: "low",
+    }) as DesktopResult<unknown>;
+    assert.equal(customProbe.ok, true);
+    assert.deepEqual(fixture.modelCalls.tests[0], { ...custom, modelId: "manual", reasoningEffort: "low" });
     const discovered = await handler(fixture, "folioloom:discover-models")(fixture.trustedEvent, {
       providerId: "deepseek",
       apiKey: "discovery-only-secret",

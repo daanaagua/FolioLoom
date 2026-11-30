@@ -102,6 +102,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       ...(compact ? { namingReferences: references, outputPlanning: ordinalIds ? "paragraph-cost-36" : "paragraph-cost-1", recovery: "failure-credit-1" } : {}),
       model: { id: modelId, provider: runtime.model.provider, api: runtime.model.api, baseUrl: runtime.model.baseUrl,
         contextWindow: runtime.model.contextWindow, maxTokens: runtime.model.maxTokens,
+        ...(runtime.model.customOptions ? { customOptions: runtime.model.customOptions } : {}),
         effort: runtime.effort ?? null, thinkingLevel: runtime.thinkingLevel ?? "high" },
       taskContext: options.taskContext === undefined ? null : taskContextMetadata(options.taskContext) };
     const identityHash = directHash(identity);
