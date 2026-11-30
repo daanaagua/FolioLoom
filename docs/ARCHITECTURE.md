@@ -1,6 +1,6 @@
 # FolioLoom 架构边界
 
-日期：2026-07-29
+日期：2026-11-30
 适用范围：仓库根目录与 `folioloom/` 生产内核
 状态：现行约定（P3 冻结）
 
@@ -15,7 +15,8 @@
 |------|------|------------------|
 | `folioloom/src/` | 正式内核：分块、调度、翻译、知识、校验、导出、桌面 | **是** |
 | `folioloom/desktop` / Electron | 用户工作台，调用同一内核 | 仅 UI/IPC/凭据壳 |
-| `main.py` + `src/`（根） | TXT/MD/DOCX/EPUB 导入适配；V1–V4 研究流水线 | **否**（仅修导入/兼容） |
+| `folioloom/src/source/source-importer.ts` | CLI 与桌面共用的 TXT/MD/DOCX/EPUB 导入器 | **是** |
+| `main.py` + `src/`（根） | 兼容导入入口；V1–V4 研究流水线 | **否**（仅修导入/兼容） |
 | `tests/`（根 Python） | 旧 Python 栈测试 | 仅随旧栈维护 |
 | `folioloom/test/` | 内核与桌面测试 | **是** |
 | `docs/superpowers/` | 规格、计划、验收报告 | 文档 |
@@ -27,7 +28,10 @@
 用户书稿
    │
    ▼
-Python main.py init  ──►  source_manifest.json + 认证原文副本
+book import / 桌面导入（TypeScript）或兼容入口 python main.py init
+   │
+   ▼
+source_manifest.json + 原始字节副本 + 规范化原文
    │
    ▼
 folioloom book doctor / book run / desktop
@@ -69,7 +73,9 @@ worker 返回结果与 usage 后，runner 才负责 settle、遥测、顺序提�
    - `main.py init` 兼容性与错误信息
    - 明确标注为研究/历史的脚本，且不得被 `folioloom` CLI/桌面默认调用
 3. 新功能默认落在 `folioloom/src/`，测试落在 `folioloom/test/`。
-4. 若未来将 import 迁入 TypeScript，另立项目；迁移完成前 Python init 仍为受支持入口。
+4. CLI 的 `book import` 和桌面导入服务均直接调用 TypeScript 的 `importSource`；Python init 保留为兼容入口。下游通过 `SourceLedger.open` 读取同一 manifest 契约。
+
+原生导入写出 `v5-source-ledger-1`：原始副本与规范化文本使用项目相对路径，各有 SHA-256；规范化文本长度与分段边界使用 Unicode 标量坐标。原生导入还在 manifest 中绑定 `source_scope.json` 的路径及摘要，供账本校验选材范围。
 
 ## 6. 持久化边界
 
@@ -84,8 +90,9 @@ worker 返回结果与 usage 后，runner 才负责 settle、遥测、顺序提�
 
 | 入口 | 用途 |
 |------|------|
-| `python main.py init …` | 建项目与 manifest |
-| `npm run folioloom -- book …` | doctor / run / status / export |
+| `npm run folioloom -- book import --source … --project … --source-language …` | 原生导入，建立认证项目 |
+| `python main.py init …` | 兼容导入，建立项目与 manifest |
+| `npm run folioloom -- book …` | doctor / run / status / audit / export |
 | `npm run desktop:dev` / 便携包 | 普通用户工作台 |
 | 根目录 Streamlit / V4 页面 | **非** v1.4+ 主入口，仅历史 |
 

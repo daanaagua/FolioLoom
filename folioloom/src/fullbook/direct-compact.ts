@@ -100,17 +100,29 @@ export function parseCompactTranslation(raw: string, source: DirectParagraph[], 
   return parseRevisionTranslation(JSON.stringify({ ...data, nameUses: uses, nameChanges: changes }), source, shared);
 }
 
+function paragraphOutputCost(paragraph: DirectParagraph, forms: readonly string[]): number {
+  const plain = stripEpubStructuralMarkers(paragraph.source);
+  const knownUses = forms.reduce((count, form) => count + (directSourceContains(plain, form) ? plain.split(form).length - 1 : 0), 0);
+  const candidates = plain.match(/\b[A-Z][a-z]+\b/gu)?.length ?? 0;
+  const markers = paragraph.source.length - plain.length;
+  return Math.ceil(plain.length * .6 + markers / 2 + 32 + Math.max(knownUses, candidates) * 18);
+}
+
+const outputReserveFactor = 4;
+
+export function fragmentOutputReservation(paragraphs: DirectParagraph[], names: DirectName[], maxOutputTokens: number): number {
+  const forms = [...new Set(names.map(name => name.source))];
+  const visible = paragraphs.reduce((cost, paragraph) => cost + paragraphOutputCost(paragraph, forms), 0);
+  return Math.min(maxOutputTokens, visible * outputReserveFactor);
+}
+
 /** Visible JSON estimate plus a conservative reasoning reserve; never split an original paragraph. */
 export function planDirectFragments(p: DirectParagraph[], names: DirectName[], maxOutputTokens: number, maxParagraphs = 24): DirectParagraph[][] {
-  const budget = Math.max(1, Math.min(6000, Math.floor(maxOutputTokens / 4)));
+  const budget = Math.max(1, Math.min(6000, Math.floor(maxOutputTokens / outputReserveFactor)));
   const result: DirectParagraph[][] = []; let batch: DirectParagraph[] = [], cost = 0;
   const forms = [...new Set(names.map(n => n.source))];
   for (const paragraph of p) {
-    const plain = stripEpubStructuralMarkers(paragraph.source);
-    const knownUses = forms.reduce((n, form) => n + (directSourceContains(plain, form) ? plain.split(form).length - 1 : 0), 0);
-    const candidates = plain.match(/\b[A-Z][a-z]+\b/gu)?.length ?? 0;
-    const markers = paragraph.source.length - plain.length;
-    const estimate = Math.ceil(plain.length * .6 + markers / 2 + 32 + Math.max(knownUses, candidates) * 18);
+    const estimate = paragraphOutputCost(paragraph, forms);
     if (batch.length && (batch.length >= maxParagraphs || cost + estimate > budget)) { result.push(batch); batch = []; cost = 0; }
     batch.push(paragraph); cost += estimate;
   }
@@ -118,13 +130,13 @@ export function planDirectFragments(p: DirectParagraph[], names: DirectName[], m
   return result;
 }
 
-export function directGenerationUsage(records: readonly DirectRecord[], windowId: string) {
+export function directGenerationUsage(records: readonly DirectRecord[], windowId: string, isInFlight?: (requestId: string) => boolean) {
   const requests = records.filter(r => r.kind === "request" && r.windowId === windowId);
   const successes = requests.filter(r => records.some(v => v.kind === "fragment_result" && v.payload.requestId === r.id && v.payload.accepted === true)).length;
   const chargedTokens = requests.reduce((n, r) => {
     const response = records.find(v => v.kind === "response" && v.payload.requestId === r.id);
     const actual = Number(response?.payload.totalTokens ?? 0), predicted = Number(r.payload.predictedTokens ?? 0);
-    return n + (response?.payload.usageComplete === true ? actual : Math.max(actual, predicted));
+    return n + (response?.payload.usageComplete === true && !isInFlight?.(r.id) ? actual : Math.max(actual, predicted));
   }, 0);
   return { requests: requests.length, successes, failures: requests.length - successes, chargedTokens };
 }

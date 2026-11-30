@@ -22,7 +22,7 @@ import { DirectNameWave } from "./direct-name-wave.js";
 import { preflightProviderStream } from "../providers/preflight.js";
 import { directAttemptLimit, directBaseAttemptLimit, directTokenBudget } from "./direct-recovery.js";
 import { DIRECT_ORDINAL_VERSION, DIRECT_ORDINAL_SYSTEM_PROMPT, DIRECT_COMPACT_VERSION, DIRECT_COMPACT_SYSTEM_PROMPT, buildCompactPrompt, parseCompactTranslation,
-  planDirectFragments, directGenerationUsage, normalizeNamingReferences } from "./direct-compact.js";
+  planDirectFragments, fragmentOutputReservation, directGenerationUsage, normalizeNamingReferences } from "./direct-compact.js";
 import { DIRECT_REVISION_SYSTEM_PROMPT, parseRevisionTranslation, planNameRevisionWave, versionedName,
   type RevisionTranslation, type RevisionWindow, type NameRevisionPlan } from "./direct-name-revisions.js";
 import { DIRECT_TRANSLATION_VERSION, DIRECT_SYSTEM_PROMPT, DirectOutputError, buildDirectPrompt, directHash,
@@ -158,6 +158,9 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
     const capacity = positive(options.maxInFlightTokens ?? Math.min(256_000, runtime.model.contextWindow * maxConcurrency), "maxInFlightTokens");
     let inFlightTokens = 0;
     let inFlightRequests = 0;
+    const activeFragments = new Map<string, { windowId: string; done: Promise<void> }>();
+    const frozenFragmentWindows = new Set<string>();
+    const fragmentErrors = new Map<string, unknown>();
     const capacityWaiters = new Set<() => void>();
     const acquireCapacity = async (tokens: number) => {
       if (tokens > capacity) throw new Error("DIRECT_INPUT_CAPACITY: in-flight token limit cannot admit this request");
@@ -221,7 +224,8 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
         }
         catch (error) { if (!(error instanceof DirectOutputError) && !(error instanceof DirectNamingConflict)) throw error; }
       }
-      const predictedTokens = Math.ceil((prompt.length + systemPrompt.length) * 1.5) + runtime.model.maxTokens;
+      const inputTokens = Math.ceil((prompt.length + systemPrompt.length) * 1.5);
+      const predictedTokens = inputTokens + runtime.model.maxTokens;
       let generationBudget = records.find(r => r.kind === "generation_budget" && r.windowId === windowId);
       if (compact && !generationBudget) {
         generationBudget = { id: `generation-budget:${windowId}`, kind: "generation_budget", windowId, key: identityHash, at: Date.now(),
@@ -229,13 +233,16 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
         append(generationBudget);
       }
       if (records.some(r => r.kind === "split" && r.key === key)) return split();
+      let capacityTokens = predictedTokens;
       if (compact) {
-        const planned = planDirectFragments(paragraphs, [...sharedNames, ...relevantDirectNames(references, paragraphs)], runtime.model.maxTokens, ordinalIds ? 36 : 24);
+        const planningNames = [...sharedNames, ...relevantDirectNames(references, paragraphs)];
+        const planned = planDirectFragments(paragraphs, planningNames, runtime.model.maxTokens, ordinalIds ? 36 : 24);
         if (planned.length > 1) {
           if (!records.some(r => r.id === `fragment-plan:${key}`)) append({ id: `fragment-plan:${key}`, kind: "fragment_plan", windowId, key, at: Date.now(),
             payload: { paragraphIds: paragraphs.map(p => p.id), fragments: planned.map(p => p.map(q => q.id)) } });
           return split(planned[0]!.length, true);
         }
+        capacityTokens = inputTokens + fragmentOutputReservation(paragraphs, planningNames, runtime.model.maxTokens);
       }
       // Replay original responses and saved fragment plans before deriving a smaller
       // provider request. Paragraph IDs and source coordinates remain unchanged.
@@ -258,30 +265,45 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       admission.addBaseline({ taskIds: [baselineKey], baselineTokens: compact ? effectiveBudget!.tokenLimit : predictedTokens * maxAttempts, source: "translate_horizon", reason: "direct bounded generation" });
       let attempt = records.filter(r => r.kind === "request" && r.key === key).length;
       const attemptLimit = directAttemptLimit(records, windowId, maxAttempts, identityHash);
-      const assertAllowance = () => {
+      const checkAllowance = (): Promise<void> | undefined => {
         if (!compact) {
           if (records.filter(r => r.kind === "request" && r.windowId === windowId).length >= attemptLimit) throw new DirectRecoveryPausedError(windowId);
           return;
         }
-        const usage = directGenerationUsage(records, windowId);
-        if (usage.failures >= attemptLimit) throw new DirectRecoveryPausedError(`${windowId} (failure allowance)`);
+        const usage = directGenerationUsage(records, windowId, id => activeFragments.has(id));
         if (usage.requests >= Number(generationBudget!.payload.maxCalls)) throw new DirectRecoveryPausedError(`${windowId} (total call guard)`);
-        if (usage.chargedTokens + predictedTokens > effectiveBudget!.tokenLimit)
+        if (usage.failures >= attemptLimit || usage.chargedTokens + predictedTokens > effectiveBudget!.tokenLimit) {
+          const pending = [...activeFragments.values()].filter(fragment => fragment.windowId === windowId);
+          if (pending.length) return Promise.race(pending.map(fragment => fragment.done));
+          if (usage.failures >= attemptLimit) throw new DirectRecoveryPausedError(`${windowId} (failure allowance)`);
           throw new Error(`DIRECT_TOKEN_BUDGET_EXHAUSTED: ${windowId}; durable budget is not renewed on resume`);
+        }
       };
       while (ledger.state().terminalRequestIds.has(`direct:${key}:${attempt}`)) attempt++;
       if (attempt >= attemptLimit)
         throw new DirectRecoveryPausedError(windowId);
-      assertAllowance();
       for (; attempt < attemptLimit; attempt++) {
         options.signal?.throwIfAborted();
-        assertAllowance();
         const waiting = records.findLast(r => r.kind === "retry" && r.key === key);
         const waitMs = Math.max(0, Number(waiting?.payload.nextAttemptAt ?? 0) - Date.now());
         if (waitMs) await delay(waitMs, undefined, { signal: options.signal });
         options.signal?.throwIfAborted();
         const requestId = `direct:${key}:${attempt}`;
-        const releaseCapacity = await acquireCapacity(predictedTokens);
+        let releaseCapacity: () => void;
+        for (;;) {
+          releaseCapacity = await acquireCapacity(capacityTokens);
+          let waitForCredit: Promise<void> | undefined;
+          try {
+            options.signal?.throwIfAborted();
+            if (fragmentErrors.has(windowId)) throw fragmentErrors.get(windowId);
+            waitForCredit = checkAllowance();
+          } catch (error) { releaseCapacity(); throw error; }
+          if (!waitForCredit) break;
+          releaseCapacity();
+          await waitForCredit;
+        }
+        const finished = Promise.withResolvers<void>();
+        if (compact) activeFragments.set(requestId, { windowId, done: finished.promise });
         let result: PiRunResult | undefined;
         let failure: unknown;
         try {
@@ -307,7 +329,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
           } catch (error) { failure = error; result = error instanceof ModelProviderError ? error.run : undefined; }
           transaction.settle({ actualTokens: result?.usage.totalTokens ?? 0, usageComplete: !!result && piRunUsageComplete(result),
             outcome: failure ? "failed" : result?.deadlineExceeded ? "cancelled" : "success" });
-        } finally { releaseCapacity(); }
+        } finally { activeFragments.delete(requestId); finished.resolve(); releaseCapacity(); }
         options.signal?.throwIfAborted();
         if (!failure) {
           if (result?.deadlineExceeded) failure = new ModelProviderError("direct request timeout", "timeout", true, result);
@@ -333,9 +355,24 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
         });
         const cut = plannedCut ?? Math.ceil(paragraphs.length / 2);
         const nextDepth = depth + (preplanned ? 0 : 1);
-        const left = await execute(windowId, paragraphs.slice(0, cut), seed, nextDepth, sharedNames, repair);
-        const inherited = learning ? [...sharedNames, ...left.names.filter(n => !sharedNames.some(s => directNameKey(s) === directNameKey(n)))] : seed ? left.names : sharedNames;
-        const right = await execute(windowId, paragraphs.slice(cut), false, nextDepth, inherited, repair);
+        const runLeft = () => execute(windowId, paragraphs.slice(0, cut), seed, nextDepth, sharedNames, repair);
+        const runRight = (contextNames: DirectName[]) => execute(windowId, paragraphs.slice(cut), false, nextDepth, contextNames, repair);
+        let left: Awaited<ReturnType<typeof runLeft>>, right: typeof left;
+        if (frozenFragmentWindows.has(windowId) && (maxConcurrency > 1 || compact)) {
+          const stopSiblings = (error: unknown): never => { fragmentErrors.set(windowId, error); throw error; };
+          const [first, second] = await Promise.allSettled([runLeft().catch(stopSiblings), runRight(sharedNames).catch(stopSiblings)]);
+          if (first.status === "rejected") throw first.reason;
+          if (second.status === "rejected") throw second.reason;
+          left = first.value;
+          right = second.value;
+        } else {
+          left = await runLeft();
+          let rightNames = sharedNames;
+          if (!frozenFragmentWindows.has(windowId)) {
+            rightNames = learning ? [...sharedNames, ...left.names.filter(n => !sharedNames.some(s => directNameKey(s) === directNameKey(n)))] : seed ? left.names : sharedNames;
+          }
+          right = await runRight(rightNames);
+        }
         const joined = [...left.paragraphs, ...right.paragraphs];
         const merged = parseDirectResponse(JSON.stringify({ paragraphs: joined }), paragraphs, []);
         return { ...merged, names: learning ? [...left.names, ...right.names.filter(n => !left.names.some(s => directNameKey(s) === directNameKey(n)))] : left.names,
@@ -442,9 +479,13 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
           if (prior) return { windowId: window.windowId, source: prior.payload.source, result: prior.payload.result } as RevisionWindow;
           const paragraphs = directParagraphs(window.blockIds.map(id => byBlock.get(id)!));
           db.bindWindowsToSnapshot(runId, [window.windowId], snapshot.id); db.claimWindow(runId, window.windowId);
-          const sharedNames = relevantDirectNames(baseNames, paragraphs);
-          const contextKey = directHash([key, window.windowId, "name_context"]);
-          if (!records.some(r => r.id === `name_context:${contextKey}`)) append({ id: `name_context:${contextKey}`, kind: "name_context",
+          const savedContext = records.find(r => r.kind === "name_context" && r.windowId === window.windowId);
+          const sharedNames = savedContext ? savedContext.payload.names as DirectName[] : relevantDirectNames(baseNames, paragraphs);
+          const frozenKey = directHash([key, window.windowId, "name_context", "frozen_fragments"]);
+          const hasPriorFragments = records.some(r => r.windowId === window.windowId && (r.kind === "request" || r.kind === "fragment_plan" || r.kind === "split"));
+          const contextKey = savedContext?.key ?? (hasPriorFragments ? directHash([key, window.windowId, "name_context"]) : frozenKey);
+          if (contextKey === frozenKey) frozenFragmentWindows.add(window.windowId);
+          if (!savedContext) append({ id: `name_context:${contextKey}`, kind: "name_context",
             windowId: window.windowId, key: contextKey, at: Date.now(), payload: { names: sharedNames } });
           const result = await execute(window.windowId, paragraphs, seed, 0, sharedNames) as RevisionTranslation;
           const draftKey = directHash([key, window.windowId, "revision-draft"]);

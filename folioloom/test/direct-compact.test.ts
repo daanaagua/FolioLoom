@@ -48,6 +48,7 @@ test("successful fragments do not spend failure credits and missing usage is con
     if (i >= 4) records.push({ id: id + ":accepted", key: id, windowId: "w", at: i, kind: "fragment_result", payload: { requestId: id, accepted: true } });
   }
   assert.deepEqual(directGenerationUsage(records, "w"), { requests: 8, successes: 4, failures: 4, chargedTokens: 160 });
+  assert.equal(directGenerationUsage(records, "w", id => id === "r0").chargedTokens, 240);
   records.push({ id: "lost", key: "lost", windowId: "w", at: 9, kind: "request", payload: { predictedTokens: 100 } });
   assert.equal(directGenerationUsage(records, "w").chargedTokens, 260);
   records.push({ id: "lost:response", key: "lost", windowId: "w", at: 9, kind: "response", payload: { requestId: "lost", totalTokens: 2, usageComplete: false } });
