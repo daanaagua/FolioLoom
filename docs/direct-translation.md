@@ -97,7 +97,7 @@ npm run folioloom -- book run --manifest project/source_manifest.json --store pr
 ```
 
 The CLI selects the wire adapter from the configured provider. Custom named routes
-use the OpenAI-compatible chat adapter and the configured base URL. Desktop model
+use Chat Completions by default or Responses when explicitly configured, at the selected base URL. Desktop model
 setup checks streamed translation JSON. A supervised task using a model validated
 only for direct translation also tests the tool round trip.
 
