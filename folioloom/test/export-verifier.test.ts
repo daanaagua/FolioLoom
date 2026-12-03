@@ -397,6 +397,21 @@ test("verifier validates EPUB 2 NCX navigation without waiving EPUB 3 navigation
     legacy.push({ name: "EPUB/toc.ncx", data: ncx });
     writeStoredZip(epub, legacy);
     assert.equal(verifyExport({ ...paths, epub }, item.store, "run-a").ok, true);
+    // NCX entries mark chapter starts; layout documents need no separate entry.
+    const chapterNavigation = legacy.map(entry => ({
+      ...entry, data: entry.name === "EPUB/package.opf"
+        ? entry.data.toString().replace("</manifest>", '<item id="layout" href="layout.xhtml" media-type="application/xhtml+xml"/></manifest>')
+          .replace("</spine>", '<itemref idref="layout"/></spine>') : entry.data,
+    }));
+    chapterNavigation.push({ name: "EPUB/layout.xhtml", data: '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Layout</title></head><body><div/></body></html>' });
+    writeStoredZip(epub, chapterNavigation);
+    assert.equal(verifyExport({ ...paths, epub }, item.store, "run-a").ok, true);
+    writeStoredZip(epub, legacy.map(entry => ({
+      ...entry, data: entry.name === "EPUB/toc.ncx"
+        ? ncx.replace(/<navMap>[\s\S]*?<\/navMap>/u, "<navMap/>") : entry.data,
+    })));
+    assert.ok(verifyExport({ ...paths, epub }, item.store, "run-a")
+      .incidentCodes.includes("EPUB_NAVIGATION_INVALID"));
     for (const [path, from, to, incident] of [
       ["EPUB/package.opf", 'toc="ncx"', 'toc="missing"', "EPUB_PACKAGE_INVALID"],
       ["EPUB/package.opf", "application/x-dtbncx+xml", "text/plain", "EPUB_PACKAGE_INVALID"],

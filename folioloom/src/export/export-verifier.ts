@@ -366,7 +366,6 @@ function verifyEpub(
       const ncx = xmlObject(xmlObject(navDocument)?.ncx);
       const navMap = xmlObject(ncx?.navMap);
       const contents = collectElements(navMap, "content");
-      const targets = new Set<string>();
       if (attribute(ncx, "version") !== "2005-1" || contents.length === 0) {
         incidents.add("EPUB_NAVIGATION_INVALID");
       }
@@ -377,11 +376,10 @@ function verifyEpub(
           || !xhtmlPaths.includes(target.path)
           || (target.fragment !== undefined && !idsByPath.get(target.path)?.has(target.fragment))) {
           incidents.add("EPUB_NAVIGATION_INVALID");
-        } else {
-          targets.add(target.path);
         }
       }
-      if (spinePaths.some(path => !targets.has(path))) incidents.add("EPUB_NAVIGATION_INVALID");
+      // EPUB 2 NCX entries describe navigation points, not every spine document.
+      // Continuation and layout documents can be absent from the table of contents.
       return;
     }
     const hrefs = collectElements(navDocument, "a")
