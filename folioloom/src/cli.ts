@@ -1689,7 +1689,7 @@ export async function main(
     } | undefined;
     // Older CLI aliases used the DeepSeek wire adapter. Keep its identity when resuming them.
     const legacyDeepSeek = savedNative?.cliEndpoint === undefined && (
-      (savedNative?.workflow?.version !== "direct-translation-6"
+      (!["direct-translation-6", "direct-translation-7"].includes(savedNative?.workflow?.version ?? "")
         && savedNative?.translationRuntime?.primary?.provider === "folioloom-deepseek")
       || (workflow === "supervised" && savedNative?.createdBy === "book-cli")
     );

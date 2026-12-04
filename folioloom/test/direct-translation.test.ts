@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildDirectPrompt, parseDirectResponse, directParagraphs, relevantDirectNames, type DirectNameCandidate } from "../src/fullbook/direct-translation.js";
+import { buildDirectPrompt, parseDirectResponse, diagnoseDirectRepair, directParagraphs, relevantDirectNames, recallDirectNames, type DirectName, type DirectNameCandidate } from "../src/fullbook/direct-translation.js";
 
 const paragraphs = directParagraphs([{ id: "b1", globalIndex: 0, sourceText: "Mira waited.\n\nShe left." }] as never);
 const candidates: DirectNameCandidate[] = [{ id: "n0", source: "Mira", examples: ["Mira waited."], occurrences: 2 }];
@@ -65,4 +65,50 @@ test("learned names require literal source and aligned target evidence, not neig
 test("one response cannot declare contradictory renderings for the same exact source form", () => {
   assert.throws(() => parseDirectResponse(JSON.stringify({ paragraphs: [["p0_0", "米拉又称蜜拉。"], ["p0_1", "她离开了。"]],
     names: [["Mira", "米拉"], ["Mira", "蜜拉"]] }), paragraphs, [], true), /DIRECT_NAMING_CONFLICT/u);
+});
+
+test("repair requires ordered in-batch IDs and at most three bad paragraphs or one quarter of the request", () => {
+  const source = Array.from({ length: 12 }, (_, i) => ({ id: "p" + i, blockId: "b", source: "line " + i }));
+  const rows = source.map(p => [p.id, "译文"]);
+  const diagnose = (paragraphs: unknown, batch = source) => diagnoseDirectRepair({ paragraphs }, batch);
+  assert.deepEqual(diagnose(rows.map((r, i) => [r[0], ({ 1: "", 4: "甲\n\n乙", 11: "\uFFFD" } as Record<number, string>)[i] ?? r[1]]))?.bad,
+    [source[1], source[4], source[11]]);
+  for (const invalid of [undefined, rows.slice(4), [rows[0], ...rows], [[-1, "译文"], ...rows.slice(1)], [...rows.slice(1), rows[0]]])
+    assert.equal(diagnose(invalid), undefined);
+  assert.equal(diagnose(rows.slice(0, 2), source.slice(0, 3)), undefined);
+  assert.equal(diagnose(rows.slice(0, 5), source.slice(0, 7)), undefined);
+});
+
+test("recall keeps exact names and all case-folded homonyms in catalog order within applicable blocks", () => {
+  const names: DirectName[] = [
+    { source: "Trivigaunti", target: "特里维", sense: "people" }, { source: "Al", target: "阿尔" },
+    { source: "Trivigaunti", target: "特里维城", sense: "city", applicableBlockIds: ["b1"] },
+    { source: "Волга", target: "伏尔加" }, { source: "Trivigaunti", target: "他处", applicableBlockIds: ["b2"] },
+    { source: "St", target: "圣" }, { source: "E123", target: "标签" }, { source: "Aria", target: "阿丽娅" },
+  ];
+  const rows = [{ ...paragraphs[0]!, source: "⟦E123.0.0⟧TRIVI⟦/E123.0.0⟧GAUNTI, Al, ВОЛГА, st, DARIA, _ARIA." }];
+  assert.deepEqual(recallDirectNames(names, rows), names.slice(0, 4));
+  assert.deepEqual(relevantDirectNames(names, rows), [names[1]]);
+  const street = { source: "Straße", target: "街" };
+  assert.deepEqual(recallDirectNames([street], [{ ...paragraphs[0]!, source: "STRASSE" }]), [street]);
+});
+
+test("English candidate recall handles plural and possessive spellings in both directions on the final word", () => {
+  const found = (source: string, text: string) => recallDirectNames([{ source, target: "译名" }], [{ ...paragraphs[0]!, source: text }]).length;
+  for (const [left, right] of [["Gate", "Gates"], ["Fox", "Foxes"], ["City", "Cities"], ["Wolf", "Wolves"], ["Knife", "Knives"],
+    ["Iron Wolf", "IRON WOLVES"], ["Wolf", "Wolf's"], ["Wolf", "Wolf’s"], ["Wolf", "Wolves'"], ["Wolf", "Wolves’"]]) {
+    assert.equal(found(left!, right!), 1, left + " / " + right);
+    assert.equal(found(right!, left!), 1, right + " / " + left);
+  }
+  assert.equal(found("Iron Wolf", "the wolves"), 0); assert.equal(found("Wolves", "werewolf"), 0);
+  assert.equal(found("Oxes", "Ox"), 0);
+});
+
+test("only locked multiword names recall capitalized core words, excluding titles, short words and substrings", () => {
+  const names: DirectName[] = [{ source: "Lizard Island", target: "蜥蜴岛", policy: "locked" },
+    { source: "Patera Silk", target: "西尔克神父", policy: "locked" }, { source: "St Al", target: "圣阿尔", policy: "locked" },
+    { source: "Lizard River", target: "蜥蜴河", policy: "preferred" }, { source: "Captain Silk", target: "西尔克船长", policy: "locked", applicableBlockIds: ["b2"] }];
+  const found = (source: string) => recallDirectNames(names, [{ ...paragraphs[0]!, source }]);
+  assert.deepEqual(found("Lizard met SILK."), names.slice(0, 2));
+  assert.deepEqual(found("The Island, Captain, River, Patera, Al and St. His silk, SILKEN and Lizards."), []);
 });

@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import test, { type TestContext } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fauxProvider, fauxAssistantMessage, type Context } from "@earendil-works/pi-ai";
+import { BookContext } from "../src/fullbook/book-context.js";
+import { type DirectName, directHash } from "../src/fullbook/direct-translation.js";
+import type { RevisionTranslation } from "../src/fullbook/direct-name-revisions.js";
+import { writeStoredZip } from "../src/export/stored-zip.js";
+import { stripEpubStructuralMarkers } from "../src/source/epub-structure.js";
 import { importSource } from "../src/source/source-importer.js";
 import { runBook } from "../src/fullbook/book-runner.js";
 import { LosslessBookStore } from "../src/storage/lossless-book-store.js";
@@ -86,4 +91,149 @@ test("a crash after translations commit but before name publication resumes with
   db = LosslessBookStore.openReadOnly(f.options.storePath);
   try { assert.equal(db.directNames("revisions")[0]!.revision, 2); assert.ok(db.activeTranslations("revisions").some(t => t.version === 2)); }
   finally { db.close(); }
+});
+
+type CompactPrompt = {
+  paragraphs: [number, string][];
+  sharedNames: (DirectName & { nameId: string; revision: number })[];
+  referenceNames: DirectName[];
+  previousTarget?: string;
+  readOnlyContext: string[];
+};
+
+async function continuityFixture(t: TestContext, chapters: string[][], format = "txt") {
+  const root = mkdtempSync(join(tmpdir(), "direct-continuity-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, "source." + format);
+  if (format === "txt") writeFileSync(source, chapters.flat().join("\n\n"));
+  else {
+    const files = chapters.map((lines, i) => ({ name: "part" + i + ".xhtml",
+      data: '<html xmlns="http://www.w3.org/1999/xhtml"><body>' + lines.map(line => "<p><em>" + line + "</em></p>").join("") + "</body></html>" }));
+    writeStoredZip(source, [
+      { name: "mimetype", data: "application/epub+zip" },
+      { name: "META-INF/container.xml", data: '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>' },
+      { name: "book.opf", data: "<package><manifest>" + files.map((f, i) => '<item id="s' + i + '" href="' + f.name + '" media-type="application/xhtml+xml"/>').join("")
+        + "</manifest><spine>" + files.map((_, i) => '<itemref idref="s' + i + '"/>').join("") + "</spine></package>" }, ...files,
+    ]);
+  }
+  const imported = await importSource({ sourcePath: source, projectDirectory: join(root, "project"), sourceLanguage: "en" });
+  const faux = fauxProvider(), prompts: CompactPrompt[] = [];
+  function respond(render: (p: CompactPrompt) => object) {
+    faux.setResponses(Array.from({ length: 24 }, () => (context: Context) => {
+      const m = context.messages.findLast(m => m.role === "user")!;
+      const p = JSON.parse(typeof m.content === "string" ? m.content : m.content.filter(c => c.type === "text").map(c => c.text).join(""));
+      prompts.push(p); return fauxAssistantMessage(JSON.stringify(render(p)));
+    }));
+  }
+  return { prompts, respond, options: { workflow: "direct" as const, manifestPath: imported.manifestPath, storePath: join(root, "book.db"),
+    runMeta: { runId: "continuity", protocolVersion: "test" }, model: faux.getModel(), streamFn: faux.provider.streamSimple.bind(faux.provider),
+    windowOptions: { maxBlocks: 1 }, maxConcurrency: 3 } };
+}
+
+for (const format of ["txt", "epub"]) test("continuity aligns waves and isolates settled context across " + format + " sections", async t => {
+  const chapters = [64, 64, 33].map((count, i) => Array.from({ length: count }, (_, j) => j ? "Passage " + i + "." + j : "Chapter " + (i + 1)));
+  const f = await continuityFixture(t, chapters, format);
+  const tail = "回".repeat(304) + "前段收尾";
+  f.respond(p => ({ paragraphs: p.paragraphs.map(([id, s]) => [id, s.replace(/Passage 0\.31|Passage \d+\.\d+|Chapter \d+/u, s =>
+    s === "Passage 0.31" ? tail : "已译" + s)]) }));
+  const result = await runBook(f.options);
+  assert.equal(result.outcome, "completed");
+  assert.deepEqual(result.waves.slice(0, 3).map(w => w.windowIds.length), [1, 1, 2]);
+  const byStart = new Map(f.prompts.map(p => [stripEpubStructuralMarkers(p.paragraphs[0]![1]), p]));
+  assert.equal(byStart.get("Passage 0.32")!.previousTarget, tail.slice(-300));
+  for (const first of ["Chapter 1", "Chapter 2", "Passage 1.32", "Chapter 3"]) assert.ok(!("previousTarget" in byStart.get(first)!));
+  assert.ok(f.prompts.every(p => p.readOnlyContext.every(s => typeof s === "string")));
+  const db = LosslessBookStore.openReadOnly(f.options.storePath);
+  try {
+    assert.equal((db.listTranslationRuns()[0]!.metadata as { workflow: { version: string } }).workflow.version, "direct-translation-7");
+    if (format === "epub") {
+      const context = BookContext.openLossless({ manifestPath: f.options.manifestPath });
+      try {
+        assert.ok(context.losslessBlocks.every(b => b.structureId === null));
+        assert.equal(context.certifiedSource!.ranges.filter(r => r.originKind === "epub_spine_member").length, chapters.length);
+        assert.match(f.prompts[0]!.paragraphs[0]![1], /⟦E/u);
+      } finally { context.close(); }
+    }
+  } finally { db.close(); }
+});
+
+test("loose references survive targeted repair and inferred locked uses patch the published text on revision", async t => {
+  const f = await continuityFixture(t, [
+    ["Chapter 1", "Lizard Island, Trivigaunti, Wolf and Heron Isle."],
+    ["Chapter 2", "Lizard and Wolves.", "TRIVIGAUNTI arrived.", "Heron Isle and Heron Isle."],
+    ["Chapter 3", "Heron Isle is named for the birds."],
+  ]);
+  const entries = [["Lizard Island", "蜥蜴岛"], ["Trivigaunti", "特里维高人"], ["Wolf", "沃尔夫"], ["Heron Isle", "赫伦岛"]] as const;
+  const refs: DirectName[] = [
+    { source: "Lizard Island", target: "蜥蜴岛", kind: "place", scope: "book", policy: "locked" },
+    { source: "Heron Isle", target: "赫伦村", kind: "place", scope: "book", policy: "locked", sense: "village" },
+  ];
+  f.respond(p => {
+    const rows = p.paragraphs, seed = rows.find(([, s]) => s.startsWith("Lizard Island,"));
+    const revision = rows.find(([, s]) => s.includes("named for the birds"));
+    const names = seed ? entries.map(([source, target], i) => ({ id: "new" + (i + 1), source, target, kind: "place", scope: "book",
+      evidence: { paragraphId: seed[0], quote: source } })) : [];
+    const shared = p.sharedNames.find(n => n.source === "Heron Isle");
+    const nameChanges = revision ? [{ nameId: shared!.nameId, expectedRevision: shared!.revision, target: "鹭岛", reason: "The island is named for birds.",
+      evidence: { paragraphId: revision[0], quote: revision[1] } }] : [];
+    return { paragraphs: rows.filter(([, s]) => rows.length !== 4 || !s.startsWith("TRIVIGAUNTI")).map(([id, s]) => [id,
+      seed && id === seed[0] ? entries.map(n => n[1]).join("、") : revision && id === revision[0] ? "鹭岛以鸟得名。"
+        : s === "Heron Isle and Heron Isle." ? "赫伦岛和赫伦岛。" : "译文。"]),
+      names, nameChanges, nameUses: seed ? names.map(n => [n.id, seed[0]]) : [] };
+  });
+  assert.equal((await runBook({ ...f.options, directProtocolVersion: "direct-translation-7", maxConcurrency: 1, namingReferences: refs })).outcome, "completed");
+  const full = f.prompts.find(p => p.paragraphs.length === 4)!;
+  assert.deepEqual(full.sharedNames.map(n => n.source), ["Heron Isle"]);
+  assert.deepEqual(full.referenceNames, [...entries.slice(0, 3).map(([source, target]) => ({ source, target, kind: "place", scope: "book", policy: "locked" })), refs[1]]);
+  const fixed = f.prompts.find(p => p.paragraphs[0]![1] === "TRIVIGAUNTI arrived.")!;
+  assert.deepEqual(fixed.sharedNames, []); assert.deepEqual(fixed.referenceNames, [full.referenceNames[1]]);
+  const db = LosslessBookStore.openReadOnly(f.options.storePath);
+  try {
+    const records = db.directRecords("continuity");
+    const draft = records.filter(r => r.kind === "name_revision_draft").map(r => r.payload.result as RevisionTranslation)
+      .find(r => r.paragraphs.some(([, s]) => s === "赫伦岛和赫伦岛。"))!;
+    assert.deepEqual(draft.nameUses.map(u => [u.target, u.start]), [["赫伦岛", 0], ["赫伦岛", 4]]);
+    assert.ok(db.activeTranslations("continuity").some(t => t.version === 2 && t.text.includes("鹭岛和鹭岛。")));
+    for (const commit of records.filter(r => r.kind === "name_revision_commit")) assert.deepEqual(commit.payload.pending, []);
+    assert.ok(!records.some(r => r.kind === "split"));
+    assert.equal(auditLosslessBookExport(db, "continuity").audit.strictExportable, true);
+  } finally { db.close(); }
+});
+
+test("resume requires the settled target, source neighbors and recalled references of the actual request", async t => {
+  const f = await continuityFixture(t, [Array.from({ length: 33 }, (_, i) => i === 32 ? "Wolves remain." : "Passage " + i + ".")]);
+  const options = { ...f.options, namingReferences: [{ source: "Wolf", target: "沃尔夫" }], maxConcurrency: 1 };
+  let translation = "原译";
+  f.respond(p => ({ paragraphs: p.paragraphs.map(([id]) => [id, translation]) }));
+  await runBook(options);
+  assert.equal(f.prompts.length, 2); assert.equal(f.prompts[1]!.previousTarget, translation);
+  const original = LosslessBookStore.openReadOnly(options.storePath);
+  const records = original.directRecords("continuity"); original.close();
+  const request = records.filter(r => r.kind === "request")[1]!;
+  const response = records.find(r => r.kind === "response" && r.payload.requestId === request.id)!;
+  const alternate = { ...options, storePath: join(dirname(options.storePath), "alternate.db") };
+  translation = "修订前文";
+  await runBook({ ...alternate, maxWindows: 1 });
+  const store = new LosslessBookStore(alternate.storePath);
+  const { workflow } = store.listTranslationRuns()[0]!.metadata as { workflow: { identityHash: string } };
+  const { referenceNames, readOnlyContext } = f.prompts[1]!;
+  const key = (refs: DirectName[], neighbors: string[], prev: string) => directHash([workflow.identityHash, request.windowId,
+    request.payload.paragraphIds, [], refs, neighbors, prev, false, false]);
+  try {
+    assert.deepEqual(referenceNames, options.namingReferences); assert.ok(readOnlyContext.length);
+    assert.equal(request.key, key(referenceNames, readOnlyContext, "原译"));
+    // Each otherwise valid stored response differs from the next request in exactly one context field.
+    for (const stale of [request.key, key(referenceNames, ["Other passage."], translation), key([], readOnlyContext, translation)]) {
+      const id = "direct:" + stale + ":0";
+      store.appendDirectRecord("continuity", { ...request, id, key: stale });
+      store.appendDirectRecord("continuity", { ...response, id: id + ":response", key: stale, payload: { ...response.payload, requestId: id } });
+    }
+  } finally { store.close(); }
+  assert.equal((await runBook(alternate)).outcome, "completed");
+  assert.equal(f.prompts.length, 4); assert.equal(f.prompts.at(-1)!.previousTarget, translation);
+  const resumed = LosslessBookStore.openReadOnly(alternate.storePath);
+  try {
+    assert.equal(resumed.directRecords("continuity").findLast(r => r.kind === "request")!.key, key(referenceNames, readOnlyContext, translation));
+    assert.equal(resumed.activeTranslations("continuity").at(-1)!.text, translation);
+  } finally { resumed.close(); }
 });

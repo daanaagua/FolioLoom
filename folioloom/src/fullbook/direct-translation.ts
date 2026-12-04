@@ -105,27 +105,61 @@ export class DirectOutputError extends Error {
   constructor(reason: string) { super(`DIRECT_OUTPUT_INVALID: ${reason}`); this.name = "DirectOutputError"; }
 }
 
-export function parseDirectResponse(text: string, paragraphs: readonly DirectParagraph[], candidates: readonly DirectNameCandidate[], learnNames: boolean | "typed" = false): DirectTranslation {
-  let data: any;
-  try { data = JSON.parse(text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/u, "$1")); }
+export function directResponseData(text: string): any {
+  try { return JSON.parse(text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/u, "$1")); }
   catch { throw new DirectOutputError("response is not complete JSON"); }
+}
+
+function paragraphTarget(row: unknown, p: DirectParagraph): string {
+  if (!Array.isArray(row) || row.length !== 2 || row[0] !== p.id || typeof row[1] !== "string")
+    throw new DirectOutputError(`expected paragraph ${p.id} in source order`);
+  const target = row[1].trim();
+  const validContent = isEpubStructureOnlyText(p.source)
+    ? target === p.source
+    : hasSemanticText(stripEpubStructuralMarkers(target));
+  if (!validContent || semanticParagraphSpans(target).length !== 1
+    || hasInvalidUnicodeScalar(target) || hasProhibitedFormatControl(target) || target.includes("\uFFFD"))
+    throw new DirectOutputError(`invalid paragraph ${p.id}`);
+  const slotError = epubStructuralTranslationError(p.source, target);
+  if (slotError) throw new DirectOutputError(`${p.id}: ${slotError}`);
+  return target;
+}
+
+/** Expects original paragraph IDs and expanded compact receipts. A malformed ID cannot be repaired by position. */
+export function diagnoseDirectRepair(data: any, paragraphs: DirectParagraph[], inferredUseCount = 0) {
+  if (paragraphs.length < 4 || !Array.isArray(data?.paragraphs)) return;
+  const valid = new Map<string, string>();
+  let previous = -1;
+  for (const row of data.paragraphs) {
+    const index = Array.isArray(row) ? paragraphs.findIndex(p => p.id === row[0]) : -1;
+    if (index <= previous) return;
+    previous = index;
+    try { valid.set(row[0], paragraphTarget(row, paragraphs[index]!)); }
+    catch (error) { if (!(error instanceof DirectOutputError)) throw error; }
+  }
+  const bad = paragraphs.filter(p => !valid.has(p.id));
+  if (!bad.length || bad.length > Math.min(3, Math.floor(paragraphs.length / 4))) return;
+  const names: any[] = Array.isArray(data.names) ? data.names : [], changes: any[] = Array.isArray(data.nameChanges) ? data.nameChanges : [];
+  const uses: any[] = Array.isArray(data.nameUses) ? data.nameUses : [];
+  if (names.length > 48 || uses.length > 256 + inferredUseCount || changes.length > 8) return;
+  const keptEvidence = (n: any) => valid.has(n?.evidence?.paragraphId);
+  const nameUses = uses.filter(u => valid.has(u?.paragraphId));
+  const removed = new Set([...names.filter(n => !keptEvidence(n)).map(n => n?.id), ...changes.filter(c => !keptEvidence(c)).map(c => c?.nameId)]);
+  if (nameUses.some(u => removed.has(u?.nameId))) return;
+  const keptInferred = inferredUseCount ? uses.slice(-inferredUseCount).filter(u => valid.has(u.paragraphId)).length : 0;
+  return { bad, good: paragraphs.filter(p => valid.has(p.id)), data: { paragraphs: [...valid],
+    ...(keptInferred ? { inferredUseCount: keptInferred } : {}),
+    names: names.filter(n => Array.isArray(n) || keptEvidence(n)), nameUses, nameChanges: changes.filter(keptEvidence) } };
+}
+
+export function parseDirectResponse(text: string, paragraphs: readonly DirectParagraph[], candidates: readonly DirectNameCandidate[], learnNames: boolean | "typed" = false): DirectTranslation {
+  const data = directResponseData(text);
   if (!data || !Array.isArray(data.paragraphs) || data.paragraphs.length !== paragraphs.length)
     throw new DirectOutputError("paragraph coverage mismatch");
   const rows: Array<[string, string]> = [];
   const translations = new Map<string, string[]>();
   for (const [i, p] of paragraphs.entries()) {
-    const row = data.paragraphs[i];
-    if (!Array.isArray(row) || row.length !== 2 || row[0] !== p.id || typeof row[1] !== "string")
-      throw new DirectOutputError(`expected paragraph ${p.id} in source order`);
-    const target = row[1].trim();
-    const validContent = isEpubStructureOnlyText(p.source)
-      ? target === p.source
-      : hasSemanticText(stripEpubStructuralMarkers(target));
-    if (!validContent || semanticParagraphSpans(target).length !== 1
-      || hasInvalidUnicodeScalar(target) || hasProhibitedFormatControl(target) || target.includes("\uFFFD"))
-      throw new DirectOutputError(`invalid paragraph ${p.id}`);
-    const slotError = epubStructuralTranslationError(p.source, target);
-    if (slotError) throw new DirectOutputError(`${p.id}: ${slotError}`);
+    const target = paragraphTarget(data.paragraphs[i], p);
     rows.push([p.id, target]);
     const list = translations.get(p.blockId) ?? []; list.push(target); translations.set(p.blockId, list);
   }
@@ -214,19 +248,74 @@ export function mergeDirectNames(base: readonly DirectName[], proposed: readonly
   return [...names.values()];
 }
 
-/** Literal, case-sensitive source attestation. Never equate homonyms or inflections. */
-export function directSourceContains(text: string, source: string): boolean {
-  if (!source) return false;
+function directSourcePattern(source: string, flags: "u" | "gu"): RegExp {
   const escaped = source.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   const word = /[\p{Script=Latin}\p{Script=Cyrillic}\p{N}_]/u;
   const left = word.test(source[0]!) ? "(?<![\\p{L}\\p{N}_])" : "";
   const right = word.test(source.at(-1)!) ? "(?![\\p{L}\\p{N}_])" : "";
-  return new RegExp(left + escaped + right, "u").test(stripEpubStructuralMarkers(text));
+  return new RegExp(left + escaped + right, flags);
+}
+
+/** Literal, case-sensitive source attestation. Never equate homonyms or inflections. */
+export function directSourceContains(text: string, source: string): boolean {
+  return !!source && directSourcePattern(source, "u").test(stripEpubStructuralMarkers(text));
+}
+
+export function directSourceCount(text: string, source: string): number {
+  return source ? stripEpubStructuralMarkers(text).match(directSourcePattern(source, "gu"))?.length ?? 0 : 0;
 }
 
 export function relevantDirectNames(names: readonly DirectName[], paragraphs: readonly DirectParagraph[]): DirectName[] {
   return names.filter(n => paragraphs.some(p => (!n.applicableBlockIds || n.applicableBlockIds.includes(p.blockId))
     && directSourceContains(p.source, n.source)));
+}
+
+const shortNameStopWords = new Set(("the of and from into upon with over under saint mount mountain lake river island isle ocean valley harbor harbour city port fort castle "
+  + "house book chapter part lady lord master doctor captain general colonel king queen prince princess father mother brother sister patera").split(" "));
+
+function foldNameCase(text: string): string {
+  // Lowercase alone misses folds such as Straße / STRASSE and historical Cyrillic forms.
+  return text.toLowerCase().replace(/\p{Changes_When_Casefolded}/gu, c => c.toUpperCase().toLowerCase());
+}
+
+function capitalizedWords(text: string): string[] {
+  return (text.match(/(?<![\p{L}\p{M}\p{N}_])[\p{Lu}\p{Lt}][\p{L}\p{M}]{3,}(?![\p{L}\p{M}\p{N}_])/gu) ?? []).map(foldNameCase);
+}
+
+function pluralForms(word: string): string[] {
+  const regular = /[^aeiou]y$/u.test(word) ? word.slice(0, -1) + "ies" : word + (/(?:s|x|z|ch|sh)$/u.test(word) ? "es" : "s");
+  if (/fe?$/u.test(word)) return [regular, word.replace(/fe?$/u, "ves")];
+  return word.endsWith("o") ? [regular, word + "es"] : [regular];
+}
+
+function foldedNameForms(source: string): string[] {
+  if ((source.match(/[\p{Script=Latin}\p{Script=Cyrillic}]/gu)?.length ?? 0) < 3) return [];
+  const folded = foldNameCase(source), last = /(?<!\S)(\p{Script=Latin}{3,})(?:['’]s|(?<=s)['’])?$/u.exec(folded);
+  if (!last) return [folded];
+  const word = last[1]!, prefix = folded.slice(0, last.index), stem = word.slice(0, -3);
+  const roots = [word.slice(0, -1), word.slice(0, -2), stem + "y", stem + "f", stem + "fe"]
+    .filter(root => root.length >= 3 && pluralForms(root).includes(word));
+  const forms = [word, ...pluralForms(word), ...roots];
+  return [...new Set([folded, ...forms.map(form => prefix + form)])];
+}
+
+export function matchesFoldedNameForm(source: string, candidate: string): boolean {
+  return foldedNameForms(source).includes(foldNameCase(candidate));
+}
+
+/** Read-only glossary candidates. Evidence and revision receipts still require literal source attestation. */
+export function recallDirectNames(names: readonly DirectName[], paragraphs: readonly DirectParagraph[]): DirectName[] {
+  const passages = paragraphs.map(p => {
+    const plain = stripEpubStructuralMarkers(p.source);
+    return { paragraph: p, folded: foldNameCase(plain), capitals: new Set(capitalizedWords(plain)) };
+  });
+  return names.filter(name => {
+    const forms = foldedNameForms(name.source);
+    const short = name.policy === "locked" && /\S\s+\S/u.test(name.source)
+      ? capitalizedWords(name.source).filter(w => !shortNameStopWords.has(w)) : [];
+    return passages.some(({ paragraph, folded, capitals }) => (!name.applicableBlockIds || name.applicableBlockIds.includes(paragraph.blockId))
+      && (directSourceContains(paragraph.source, name.source) || forms.some(form => directSourceContains(folded, form)) || short.some(w => capitals.has(w))));
+  });
 }
 
 export class DirectNamingConflict extends Error {

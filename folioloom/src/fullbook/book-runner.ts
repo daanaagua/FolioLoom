@@ -440,7 +440,7 @@ export interface LosslessBookRunOptions {
   /** Immutable model-generated suggestions, filtered for each direct request. */
   namingReferences?: readonly import("./direct-translation.js").DirectName[];
   /** Compatibility selection for new stores; existing stores retain their protocol. */
-  directProtocolVersion?: "direct-translation-4" | "direct-translation-5" | "direct-translation-6";
+  directProtocolVersion?: "direct-translation-4" | "direct-translation-5" | "direct-translation-6" | "direct-translation-7";
   workflow?: TranslationWorkflow;
   planningMode?: PlanningMode;
   deliveryMode?: DeliveryMode;

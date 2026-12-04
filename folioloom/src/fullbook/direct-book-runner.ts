@@ -9,7 +9,7 @@ import { RunLease } from "../kernel/run-lease.js";
 import { createKnowledgeSnapshot } from "../knowledge/snapshot.js";
 import { canonicalJson } from "../knowledge/knowledge-store.js";
 import { SourceLedger } from "../source/source-ledger.js";
-import { isEpubStructureOnlyText } from "../source/epub-structure.js";
+import { isEpubStructureOnlyText, stripEpubStructuralMarkers } from "../source/epub-structure.js";
 import { LosslessBookStore } from "../storage/lossless-book-store.js";
 import type { LosslessBookRunOptions, LosslessBookRunResult } from "./book-runner.js";
 import { BookContext } from "./book-context.js";
@@ -21,15 +21,17 @@ import { emptyRevalidationDrainReport } from "./revalidation-executor.js";
 import { DirectNameWave } from "./direct-name-wave.js";
 import { preflightProviderStream } from "../providers/preflight.js";
 import { directAttemptLimit, directBaseAttemptLimit, directTokenBudget } from "./direct-recovery.js";
-import { DIRECT_ORDINAL_VERSION, DIRECT_ORDINAL_SYSTEM_PROMPT, DIRECT_COMPACT_VERSION, DIRECT_COMPACT_SYSTEM_PROMPT, buildCompactPrompt, parseCompactTranslation,
-  planDirectFragments, fragmentOutputReservation, directGenerationUsage, normalizeNamingReferences } from "./direct-compact.js";
-import { DIRECT_REVISION_SYSTEM_PROMPT, parseRevisionTranslation, planNameRevisionWave, versionedName,
+import { DIRECT_CONTINUITY_VERSION, DIRECT_CONTINUITY_SYSTEM_PROMPT, DIRECT_ORDINAL_VERSION, DIRECT_ORDINAL_SYSTEM_PROMPT, DIRECT_COMPACT_VERSION, DIRECT_COMPACT_SYSTEM_PROMPT, buildCompactPrompt, parseCompactTranslation, expandCompactResponse,
+  planDirectFragments, fragmentOutputReservation, directGenerationUsage, normalizeNamingReferences, recalledReferences } from "./direct-compact.js";
+import { DIRECT_REVISION_SYSTEM_PROMPT, parseRevisionTranslation, planNameRevisionWave, flagMissingReceipts, checkRepairedReceipts, versionedName,
   type RevisionTranslation, type RevisionWindow, type NameRevisionPlan } from "./direct-name-revisions.js";
 import { DIRECT_TRANSLATION_VERSION, DIRECT_SYSTEM_PROMPT, DirectOutputError, buildDirectPrompt, directHash,
-  DIRECT_MEMORY_VERSION, DIRECT_MEMORY_SYSTEM_PROMPT, DirectNamingConflict, assertDirectNamesCompatible, relevantDirectNames,
+  DIRECT_MEMORY_VERSION, DIRECT_MEMORY_SYSTEM_PROMPT, DirectNamingConflict, assertDirectNamesCompatible, relevantDirectNames, recallDirectNames,
   DIRECT_TYPED_VERSION, DIRECT_TYPED_SYSTEM_PROMPT, DIRECT_REVISION_VERSION, directNameKey, equivalentDirectRendering, mergeDirectNames,
-  directParagraphs, directNameCandidates, parseDirectResponse,
+  directParagraphs, directNameCandidates, parseDirectResponse, directResponseData, diagnoseDirectRepair,
   type DirectName, type DirectParagraph, type DirectRecord, type DirectTranslation } from "./direct-translation.js";
+
+type Fragment = DirectTranslation & Partial<Omit<RevisionTranslation, keyof DirectTranslation>>;
 
 export class DirectRecoveryPausedError extends Error {
   readonly code = "DIRECT_RECOVERY_PAUSED";
@@ -50,7 +52,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
   if (options.supervisorMode === "bounded" || options.chapterReviewMode === "bounded" || options.planningMode === "source")
     throw new Error("direct workflow cannot enable model supervision or chapter review");
   const maxConcurrency = positive(options.maxConcurrency ?? 2, "maxConcurrency");
-  if (options.directProtocolVersion !== undefined && ![DIRECT_REVISION_VERSION, DIRECT_COMPACT_VERSION, DIRECT_ORDINAL_VERSION].includes(options.directProtocolVersion))
+  if (options.directProtocolVersion !== undefined && ![DIRECT_REVISION_VERSION, DIRECT_COMPACT_VERSION, DIRECT_ORDINAL_VERSION, DIRECT_CONTINUITY_VERSION].includes(options.directProtocolVersion))
     throw new Error("unsupported direct protocol selection");
   let maxAttempts = directBaseAttemptLimit([], options.maxAttempts);
   const limit = options.maxWindows ?? Number.MAX_SAFE_INTEGER;
@@ -68,16 +70,19 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
     const db = store;
     const existing = db.listTranslationRuns().find(r => r.runId === runId);
     const recordedVersion = (existing?.metadata as any)?.workflow?.version;
-    const version = existing ? recordedVersion : options.directProtocolVersion ?? DIRECT_ORDINAL_VERSION;
+    const version = existing ? recordedVersion : options.directProtocolVersion ?? DIRECT_CONTINUITY_VERSION;
     if (existing && options.directProtocolVersion && options.directProtocolVersion !== recordedVersion)
       throw new Error("direct protocol version mismatch");
     const systemPrompt = new Map([
       [DIRECT_TRANSLATION_VERSION, DIRECT_SYSTEM_PROMPT], [DIRECT_MEMORY_VERSION, DIRECT_MEMORY_SYSTEM_PROMPT],
       [DIRECT_TYPED_VERSION, DIRECT_TYPED_SYSTEM_PROMPT], [DIRECT_REVISION_VERSION, DIRECT_REVISION_SYSTEM_PROMPT],
       [DIRECT_COMPACT_VERSION, DIRECT_COMPACT_SYSTEM_PROMPT], [DIRECT_ORDINAL_VERSION, DIRECT_ORDINAL_SYSTEM_PROMPT],
+      [DIRECT_CONTINUITY_VERSION, DIRECT_CONTINUITY_SYSTEM_PROMPT],
     ]).get(version);
     if (!systemPrompt) throw new Error("unsupported direct workflow version");
-    const ordinalIds = version === DIRECT_ORDINAL_VERSION;
+    const continuity = version === DIRECT_CONTINUITY_VERSION;
+    const ordinalIds = continuity || version === DIRECT_ORDINAL_VERSION;
+    const fragmentOptions = continuity ? { effort: runtime.effort ?? runtime.thinkingLevel ?? "high", maxVisibleTokens: 8500 } : undefined;
     const compact = ordinalIds || version === DIRECT_COMPACT_VERSION;
     const revisioned = compact || version === DIRECT_REVISION_VERSION;
     const typed = revisioned || version === DIRECT_TYPED_VERSION;
@@ -99,7 +104,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       throw new Error("glossary source version mismatch");
     const identity = { version, promptHash: directHash(systemPrompt), source: context.sourceLedger.sourceVersion,
       plan: windows, candidates, names: userNames, style: options.styleState ?? null,
-      ...(compact ? { namingReferences: references, outputPlanning: ordinalIds ? "paragraph-cost-36" : "paragraph-cost-1", recovery: "failure-credit-1" } : {}),
+      ...(compact ? { namingReferences: references, outputPlanning: continuity ? "paragraph-cost-effort-8500" : ordinalIds ? "paragraph-cost-36" : "paragraph-cost-1", recovery: "failure-credit-1" } : {}),
       model: { id: modelId, provider: runtime.model.provider, api: runtime.model.api, baseUrl: runtime.model.baseUrl,
         contextWindow: runtime.model.contextWindow, maxTokens: runtime.model.maxTokens,
         ...(runtime.model.customOptions ? { customOptions: runtime.model.customOptions } : {}),
@@ -145,6 +150,26 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
     const stream = bindTaskContext(runtime.streamFn, options.taskContext);
     const allParagraphs = directParagraphs(blocks);
     const byBlock = new Map(blocks.map(b => [b.id, b]));
+    const spine = continuity ? context.certifiedSource?.ranges.filter(range => range.originKind === "epub_spine_member") : undefined;
+    function sectionOf(blockId: string | undefined): string | null {
+      const block = blockId && byBlock.get(blockId);
+      if (!block) return null;
+      return block.structureId || spine?.find(r => r.canonicalStart <= block.canonicalStart && block.canonicalStart < r.canonicalEnd)?.originRef || null;
+    }
+    function revisionWaveSize(pending: typeof windows): number {
+      const limit = Math.min(maxConcurrency, pending.length);
+      for (let size = 1; size < limit; size++) {
+        const last = pending[size - 1]!, next = sectionOf(pending[size]!.blockIds[0]);
+        const section = sectionOf(last.blockIds[0]);
+        if (!next || !section || next === section || sectionOf(last.blockIds.at(-1)) !== section) continue;
+        // Include the preceding settled window when the seed or concurrency limit divided a chapter.
+        const prior = size >= 2 ? pending[size - 2] : windows[last.ordinal - 1];
+        if (sectionOf(prior?.blockIds.at(-1)) === section
+          && (size >= 2 || sectionOf(pending[size + 1]?.blockIds[0]) === next)) return size;
+      }
+      return limit;
+    }
+    let settledBeforeWave: ReadonlyMap<string, string> | undefined;
     let names = [...userNames];
     const currentNames = (paragraphs: readonly DirectParagraph[], catalog: readonly DirectName[] = db.directNames(runId)): DirectName[] => {
       const explicit = relevantDirectNames(userNames, paragraphs);
@@ -180,19 +205,28 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       return () => { inFlightTokens -= tokens; inFlightRequests--; for (const wake of [...capacityWaiters]) wake(); };
     };
 
-    const execute = async (windowId: string, paragraphs: DirectParagraph[], seed: boolean, depth = 0, sharedNames = names, repair = false): Promise<DirectTranslation & Partial<Omit<RevisionTranslation, keyof DirectTranslation>>> => {
+    const execute = async (windowId: string, paragraphs: DirectParagraph[], seed: boolean, depth = 0, contextNames = names, repair = false,
+      singleAttempt = false, replayFragments?: string[][]): Promise<Fragment> => {
       options.signal?.throwIfAborted();
-      if (compact) sharedNames = relevantDirectNames(sharedNames, paragraphs);
+      const sharedNames = compact ? relevantDirectNames(contextNames, paragraphs) : contextNames;
+      const promptReferences = continuity ? recalledReferences([...contextNames, ...references], paragraphs, sharedNames) : references;
+      // A loose window match can remain relevant in a child even when its parent had no exact shared ID.
+      const childNames = continuity ? contextNames : sharedNames;
       const first = allParagraphs.findIndex(p => p.id === paragraphs[0]?.id);
       const last = allParagraphs.findIndex(p => p.id === paragraphs.at(-1)?.id);
       const neighbors = [allParagraphs[first - 1]?.source.slice(-600), allParagraphs[last + 1]?.source.slice(0, 600)].filter((s): s is string => !!s);
-      const prompt = compact ? buildCompactPrompt(paragraphs, sharedNames, neighbors, options.styleState, references, ordinalIds)
+      const prev = allParagraphs[first - 1];
+      const settled = settledBeforeWave && prev && sectionOf(prev.blockId) === sectionOf(paragraphs[0]!.blockId)
+        ? settledBeforeWave.get(prev.blockId) : undefined;
+      const previousTarget = settled ? stripEpubStructuralMarkers(settled.split("\n\n").at(-1)!).trim().slice(-300) || undefined : undefined;
+      const prompt = compact ? buildCompactPrompt(paragraphs, sharedNames, neighbors, options.styleState, promptReferences, ordinalIds, continuity ? { previousTarget } : undefined)
         : buildDirectPrompt({ paragraphs, candidates, names: sharedNames, neighbors, seed, style: options.styleState, typed, revisioned });
-      const key = directHash(typed ? [identityHash, windowId, paragraphs.map(p => p.id), sharedNames, seed, repair] : [identityHash, windowId, paragraphs.map(p => p.id), sharedNames, seed]);
-      const parse = (text: string) => {
-        if (compact) return parseCompactTranslation(text, paragraphs, sharedNames, ordinalIds);
-        if (revisioned) return parseRevisionTranslation(text, paragraphs, sharedNames);
-        const result = parseDirectResponse(text, paragraphs, seed ? candidates : [], typed ? "typed" : learning);
+      const key = continuity ? directHash([identityHash, windowId, paragraphs.map(p => p.id), sharedNames, promptReferences, neighbors, previousTarget ?? null, seed, repair])
+        : directHash(typed ? [identityHash, windowId, paragraphs.map(p => p.id), sharedNames, seed, repair] : [identityHash, windowId, paragraphs.map(p => p.id), sharedNames, seed]);
+      const parse = (text: string, source = paragraphs, expanded = false, inferredUseCount = 0): Fragment => {
+        if (compact && !expanded) return parseCompactTranslation(text, source, sharedNames, ordinalIds, continuity);
+        if (revisioned) return parseRevisionTranslation(text, source, sharedNames, inferredUseCount);
+        const result = parseDirectResponse(text, source, seed ? candidates : [], typed ? "typed" : learning);
         if (learning && (!typed || repair)) assertDirectNamesCompatible(result.names, sharedNames);
         return result;
       };
@@ -210,6 +244,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
         && r.payload.seed === seed && canonicalJson(r.payload.paragraphIds) === paragraphIds).map(r => r.id) : []);
       const responses = records.filter(r => r.kind === "response" && (r.key === key
         || (legacyReplay && r.windowId === windowId && eligibleRequests.has(String(r.payload.requestId)))));
+      let invalidResponse: string | undefined;
       for (const response of responses) {
         if (response.payload.stopReason !== "stop") continue;
         try {
@@ -223,8 +258,12 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
           accepted(String(response.payload.requestId));
           return result;
         }
-        catch (error) { if (!(error instanceof DirectOutputError) && !(error instanceof DirectNamingConflict)) throw error; }
+        catch (error) {
+          if (error instanceof DirectOutputError && response.key === key) invalidResponse = String(response.payload.text);
+          else if (!(error instanceof DirectOutputError) && !(error instanceof DirectNamingConflict)) throw error;
+        }
       }
+      if (singleAttempt && records.some(r => r.kind === "request" && r.key === key)) throw new DirectOutputError("targeted request already attempted");
       const inputTokens = Math.ceil((prompt.length + systemPrompt.length) * 1.5);
       const predictedTokens = inputTokens + runtime.model.maxTokens;
       let generationBudget = records.find(r => r.kind === "generation_budget" && r.windowId === windowId);
@@ -234,27 +273,38 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
         append(generationBudget);
       }
       if (records.some(r => r.kind === "split" && r.key === key)) return split();
+      if (invalidResponse !== undefined && paragraphs.length > 1 && depth < 12) return repairOrSplit(invalidResponse);
       let capacityTokens = predictedTokens;
       if (compact) {
+        const savedPlan = records.find(r => r.kind === "fragment_plan" && r.id === `fragment-plan:${key}`);
+        const saved = savedPlan?.payload.fragments as string[][] | undefined;
+        if (saved && saved.length > 1) {
+          if (saved.some(group => !Array.isArray(group) || !group.length) || canonicalJson(saved.flat()) !== paragraphIds)
+            throw new Error("saved fragment plan does not cover request paragraphs in order");
+          replayFragments = saved;
+        }
+        // A crash can leave only the parent plan. Carry its remaining cuts down to the leaves.
+        if (replayFragments && replayFragments.length > 1) return split(replayFragments[0]!.length, true);
         const planningNames = [...sharedNames, ...relevantDirectNames(references, paragraphs)];
-        const planned = planDirectFragments(paragraphs, planningNames, runtime.model.maxTokens, ordinalIds ? 36 : 24);
+        const planned = replayFragments ? [paragraphs] : planDirectFragments(paragraphs, planningNames, runtime.model.maxTokens, ordinalIds ? 36 : 24, fragmentOptions);
         if (planned.length > 1) {
-          if (!records.some(r => r.id === `fragment-plan:${key}`)) append({ id: `fragment-plan:${key}`, kind: "fragment_plan", windowId, key, at: Date.now(),
+          if (!savedPlan) append({ id: `fragment-plan:${key}`, kind: "fragment_plan", windowId, key, at: Date.now(),
             payload: { paragraphIds: paragraphs.map(p => p.id), fragments: planned.map(p => p.map(q => q.id)) } });
           return split(planned[0]!.length, true);
         }
-        capacityTokens = inputTokens + fragmentOutputReservation(paragraphs, planningNames, runtime.model.maxTokens);
+        capacityTokens = inputTokens + fragmentOutputReservation(paragraphs, planningNames, runtime.model.maxTokens, fragmentOptions?.effort);
       }
       // Replay original responses and saved fragment plans before deriving a smaller
       // provider request. Paragraph IDs and source coordinates remain unchanged.
       const prose = paragraphs.filter(p => !isEpubStructureOnlyText(p.source));
       if (prose.length !== paragraphs.length) {
-        const generated = prose.length ? await execute(windowId, prose, seed, depth, sharedNames, repair) : undefined;
+        const generated = prose.length ? await execute(windowId, prose, seed, depth, childNames, repair, singleAttempt) : undefined;
         const translated = new Map(generated?.paragraphs ?? []);
         const restored = parseDirectResponse(JSON.stringify({ paragraphs: paragraphs.map(p =>
           [p.id, isEpubStructureOnlyText(p.source) ? p.source : translated.get(p.id)]) }), paragraphs, []);
         return { ...restored, names: generated?.names ?? [], ...(revisioned ? {
           nameUses: generated?.nameUses ?? [], nameChanges: generated?.nameChanges ?? [], namingIssues: generated?.namingIssues ?? [],
+          ...(generated?.inferredUseCount ? { inferredUseCount: generated.inferredUseCount } : {}),
         } : {}) };
       }
       if (predictedTokens > runtime.model.contextWindow) {
@@ -332,6 +382,10 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
             outcome: failure ? "failed" : result?.deadlineExceeded ? "cancelled" : "success" });
         } finally { activeFragments.delete(requestId); finished.resolve(); releaseCapacity(); }
         options.signal?.throwIfAborted();
+        if (singleAttempt && (failure || result?.deadlineExceeded)) {
+          if (failure && result?.providerResponses?.length && !responseFor(requestId)) throw failure;
+          throw new DirectOutputError("targeted generation failed");
+        }
         if (!failure) {
           if (result?.deadlineExceeded) failure = new ModelProviderError("direct request timeout", "timeout", true, result);
           else if (result?.stopReason !== "stop") failure = new DirectOutputError(`incomplete generation: ${result?.stopReason}`);
@@ -340,7 +394,9 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
             catch (error) { failure = error; }
           }
         }
-        if (failure instanceof DirectOutputError && paragraphs.length > 1 && depth < 12) return split();
+        if (singleAttempt) throw failure;
+        if (failure instanceof DirectOutputError && paragraphs.length > 1 && depth < 12)
+          return result?.stopReason === "stop" ? repairOrSplit(String(responseFor(requestId)?.payload.text ?? "")) : split();
         const transient = failure instanceof ModelProviderError && failure.retryable && ["busy", "timeout", "throttled"].includes(failure.kind);
         if (!transient && !(failure instanceof DirectOutputError) && !(failure instanceof DirectNamingConflict)) throw failure;
         if (attempt + 1 >= attemptLimit || records.filter(r => r.kind === "retry").length >= 128) throw new DirectRecoveryPausedError(windowId);
@@ -350,35 +406,76 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       }
       throw new DirectRecoveryPausedError(windowId);
 
-      async function split(plannedCut?: number, preplanned = false): Promise<DirectTranslation & Partial<Omit<RevisionTranslation, keyof DirectTranslation>>> {
+      async function repairOrSplit(raw: string): Promise<Fragment> {
+        if (paragraphs.length < 4) return split();
+        try {
+          const data = compact ? expandCompactResponse(raw, paragraphs, sharedNames, ordinalIds, continuity) : directResponseData(raw);
+          const parts = diagnoseDirectRepair(data, paragraphs, continuity ? data.inferredUseCount : 0);
+          if (parts) {
+            const kept = parse(JSON.stringify(parts.data), parts.good, true, parts.data.inferredUseCount);
+            if (revisioned) checkRepairedReceipts(parts.good, kept as RevisionTranslation, sharedNames, continuity);
+            const fixed = await execute(windowId, parts.bad, false, depth + 1, childNames, repair, true);
+            return join(kept, fixed, true);
+          }
+        } catch (error) {
+          options.signal?.throwIfAborted();
+          if (!(error instanceof DirectOutputError || error instanceof DirectNamingConflict || error instanceof DirectRecoveryPausedError)) throw error;
+        }
+        return split();
+      }
+
+      async function split(plannedCut?: number, preplanned = false): Promise<Fragment> {
+        if (singleAttempt) throw new DirectOutputError("targeted request requires splitting");
         if (!preplanned && !records.some(r => r.kind === "split" && r.key === key)) append({
           id: `split:${key}`, kind: "split", windowId, key, at: Date.now(), payload: { paragraphIds: paragraphs.map(p => p.id) },
         });
         const cut = plannedCut ?? Math.ceil(paragraphs.length / 2);
         const nextDepth = depth + (preplanned ? 0 : 1);
-        const runLeft = () => execute(windowId, paragraphs.slice(0, cut), seed, nextDepth, sharedNames, repair);
-        const runRight = (contextNames: DirectName[]) => execute(windowId, paragraphs.slice(cut), false, nextDepth, contextNames, repair);
+        const saved = preplanned ? replayFragments : undefined;
+        const runLeft = () => execute(windowId, paragraphs.slice(0, cut), seed, nextDepth, childNames, repair, false, saved?.slice(0, 1));
+        const runRight = (contextNames: DirectName[]) => execute(windowId, paragraphs.slice(cut), false, nextDepth, contextNames, repair, false, saved?.slice(1));
         let left: Awaited<ReturnType<typeof runLeft>>, right: typeof left;
         if (frozenFragmentWindows.has(windowId) && (maxConcurrency > 1 || compact)) {
           const stopSiblings = (error: unknown): never => { fragmentErrors.set(windowId, error); throw error; };
-          const [first, second] = await Promise.allSettled([runLeft().catch(stopSiblings), runRight(sharedNames).catch(stopSiblings)]);
+          const [first, second] = await Promise.allSettled([runLeft().catch(stopSiblings), runRight(childNames).catch(stopSiblings)]);
           if (first.status === "rejected") throw first.reason;
           if (second.status === "rejected") throw second.reason;
           left = first.value;
           right = second.value;
         } else {
           left = await runLeft();
-          let rightNames = sharedNames;
+          let rightNames = childNames;
           if (!frozenFragmentWindows.has(windowId)) {
-            rightNames = learning ? [...sharedNames, ...left.names.filter(n => !sharedNames.some(s => directNameKey(s) === directNameKey(n)))] : seed ? left.names : sharedNames;
+            rightNames = learning ? [...childNames, ...mergeDirectNames([], left.names).filter(n => !childNames.some(s => directNameKey(s) === directNameKey(n)))] : seed ? left.names : childNames;
           }
           right = await runRight(rightNames);
         }
-        const joined = [...left.paragraphs, ...right.paragraphs];
-        const merged = parseDirectResponse(JSON.stringify({ paragraphs: joined }), paragraphs, []);
-        return { ...merged, names: learning ? [...left.names, ...right.names.filter(n => !left.names.some(s => directNameKey(s) === directNameKey(n)))] : left.names,
-          ...(revisioned ? { nameUses: [...left.nameUses!, ...right.nameUses!], nameChanges: [...left.nameChanges!, ...right.nameChanges!],
-            namingIssues: [...left.namingIssues!, ...right.namingIssues!] } : {}) } as DirectTranslation & Partial<Omit<RevisionTranslation, keyof DirectTranslation>>;
+        return join(left, right);
+      }
+
+      function join(left: Fragment, right: Fragment, targeted = false): Fragment {
+        const rows = [...left.paragraphs, ...right.paragraphs], declared = [...left.names, ...right.names];
+        if (targeted) {
+          const order = new Map(paragraphs.map((p, i) => [p.id, i]));
+          rows.sort((a, b) => order.get(a[0])! - order.get(b[0])!);
+          declared.sort((a, b) => (order.get(a.evidence?.paragraphId ?? "") ?? 0) - (order.get(b.evidence?.paragraphId ?? "") ?? 0));
+          if (!revisioned) {
+            const names = typed ? declared : declared.map(n => [(seed && candidates.find(c => c.source === n.source)?.id) || n.source, n.target]);
+            return parse(JSON.stringify({ paragraphs: rows, names }));
+          }
+        }
+        const merged = parseDirectResponse(JSON.stringify({ paragraphs: rows }), paragraphs, []);
+        if (!revisioned) return { ...merged, names: learning ? mergeDirectNames([], declared) : left.names };
+        const first = new Map(mergeDirectNames([], declared).map(n => [n.nameId, n]));
+        // Preserve losing declarations until wave settlement can check the other windows for missing receipts.
+        const distinct = declared.filter(n => first.get(n.nameId) === n || !equivalentDirectRendering(n.source, first.get(n.nameId)!.target, n.target));
+        const variants = distinct.filter(n => n.policy === "locked" && first.get(n.nameId) !== n);
+        const inferredUseCount = (left.inferredUseCount ?? 0) + (right.inferredUseCount ?? 0);
+        const result = { ...merged, names: distinct, ...(inferredUseCount ? { inferredUseCount } : {}), nameUses: [...left.nameUses!, ...right.nameUses!],
+          nameChanges: [...left.nameChanges!, ...right.nameChanges!], namingIssues: [...left.namingIssues!, ...right.namingIssues!] } as RevisionTranslation;
+        flagMissingReceipts(result.namingIssues, variants, paragraphs, result);
+        if (targeted) checkRepairedReceipts(paragraphs, result, sharedNames, continuity);
+        return result;
       }
     };
 
@@ -475,13 +572,18 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
       let planRecord = records.find(r => r.kind === "name_revision_plan" && r.key === planKey);
       waves.push({ wave: waves.length, concurrency: maxConcurrency, windowIds: fullMembers.map(w => w.windowId) });
       if (!planRecord) {
+        if (continuity) {
+          const waveBlocks = new Set(fullMembers.flatMap(w => w.blockIds));
+          settledBeforeWave = new Map(db.activeTranslations(runId).filter(t => !waveBlocks.has(t.blockId)).map(t => [t.blockId, t.text]));
+        }
         const results = await Promise.allSettled(fullMembers.map(async window => {
           const prior = records.find(r => r.kind === "name_revision_draft" && r.payload.waveKey === key && r.windowId === window.windowId);
           if (prior) return { windowId: window.windowId, source: prior.payload.source, result: prior.payload.result } as RevisionWindow;
           const paragraphs = directParagraphs(window.blockIds.map(id => byBlock.get(id)!));
           db.bindWindowsToSnapshot(runId, [window.windowId], snapshot.id); db.claimWindow(runId, window.windowId);
           const savedContext = records.find(r => r.kind === "name_context" && r.windowId === window.windowId);
-          const sharedNames = savedContext ? savedContext.payload.names as DirectName[] : relevantDirectNames(baseNames, paragraphs);
+          const sharedNames = savedContext ? savedContext.payload.names as DirectName[]
+            : (continuity ? recallDirectNames : relevantDirectNames)(baseNames, paragraphs);
           const frozenKey = directHash([key, window.windowId, "name_context", "frozen_fragments"]);
           const hasPriorFragments = records.some(r => r.windowId === window.windowId && (r.kind === "request" || r.kind === "fragment_plan" || r.kind === "split"));
           const contextKey = savedContext?.key ?? (hasPriorFragments ? directHash([key, window.windowId, "name_context"]) : frozenKey);
@@ -499,7 +601,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
         const history = new Map<string, RevisionWindow>();
         for (const record of records.filter(r => r.kind === "name_revision_commit"))
           for (const window of record.payload.windows as RevisionWindow[]) history.set(window.windowId, window);
-        const plan = planNameRevisionWave(baseNames, results.map(r => (r as PromiseFulfilledResult<RevisionWindow>).value), [...history.values()]);
+        const plan = planNameRevisionWave(baseNames, results.map(r => (r as PromiseFulfilledResult<RevisionWindow>).value), [...history.values()], continuity);
         plan.history = plan.history.filter(w => plan.patches.some(p => p.windowId === w.windowId));
         const active = db.activeTranslations(runId);
         const historicalPatches = plan.history.flatMap(w => w.result.translations.map(t => ({ ...t, windowId: w.windowId }))).flatMap(t => {
@@ -561,7 +663,7 @@ export async function runDirectBook(options: LosslessBookRunOptions): Promise<Lo
         pending.splice(Math.max(0, limit - completedThisInvocation));
         if (pending[0]?.ordinal === 0 && !userNames.length && !options.shouldPause?.()) await runRevisionWave([pending.shift()!], true);
         while (pending.length && !options.shouldPause?.() && !options.signal?.aborted) {
-          const members = pending.splice(0, maxConcurrency);
+          const members = pending.splice(0, continuity ? revisionWaveSize(pending) : maxConcurrency);
           await runRevisionWave(members);
         }
       } else if (pending.length && !seedFinished && !options.shouldPause?.()) {
