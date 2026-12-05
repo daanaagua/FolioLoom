@@ -51,7 +51,7 @@ export function directAttemptLimit(records: readonly DirectRecord[], windowId: s
 function identity(store: LosslessBookStore, runId: string): string {
   const run = store.listTranslationRuns().find(r => r.runId === runId);
   const workflow = (run?.metadata as any)?.workflow;
-  if (workflow?.name !== "direct" || !["direct-translation-1", "direct-translation-2", "direct-translation-3", "direct-translation-4", "direct-translation-5", "direct-translation-6", "direct-translation-7"].includes(workflow.version))
+  if (workflow?.name !== "direct" || !["direct-translation-1", "direct-translation-2", "direct-translation-3", "direct-translation-4", "direct-translation-5", "direct-translation-6", "direct-translation-7", "direct-translation-8"].includes(workflow.version))
     throw new Error("direct recovery requires a supported existing direct run");
   return workflow.identityHash;
 }
@@ -120,7 +120,7 @@ export function extendDirectTokenBudget(storePath: string, runId: string, value:
     store = new LosslessBookStore(storePath);
     const identityHash = identity(store, runId);
     const workflow = (store.listTranslationRuns().find(r => r.runId === runId)?.metadata as any)?.workflow;
-    if (!["direct-translation-5", "direct-translation-6", "direct-translation-7"].includes(workflow.version)) throw new Error("token budget extension requires direct-translation-5 or later");
+    if (!["direct-translation-5", "direct-translation-6", "direct-translation-7", "direct-translation-8"].includes(workflow.version)) throw new Error("token budget extension requires direct-translation-5 or later");
     if (request.expectedIdentityHash !== identityHash) throw new Error("direct budget extension identity mismatch");
     const records = store.directRecords(runId), id = `token-budget-extension:${request.requestId}`;
     const prior = records.find(r => r.id === id);
@@ -147,13 +147,14 @@ export function extendDirectTokenBudget(storePath: string, runId: string, value:
 export function directRecoveryStatus(store: LosslessBookStore, runId: string, requestedBaseAttemptLimit?: number) {
   const identityHash = identity(store, runId), records = store.directRecords(runId);
   const baseAttemptLimit = directBaseAttemptLimit(records, requestedBaseAttemptLimit);
-  const compact = ["direct-translation-5", "direct-translation-6", "direct-translation-7"].includes((store.listTranslationRuns().find(r => r.runId === runId)?.metadata as any)?.workflow?.version);
+  const protocol = (store.listTranslationRuns().find(r => r.runId === runId)?.metadata as any)?.workflow?.version;
+  const compact = ["direct-translation-5", "direct-translation-6", "direct-translation-7", "direct-translation-8"].includes(protocol);
   return { runId, identityHash, baseAttemptLimit, lifetimeAttemptCap: MAX_DIRECT_ATTEMPT_LIMIT,
     unknownUsage: store.loadTokenLedgerEvents(runId).filter(e => e.type === "settled" && !e.usageComplete).length,
     windows: store.allWindows(runId).flatMap(window => {
       const requests = records.filter(r => r.kind === "request" && r.windowId === window.windowId);
       const limit = directAttemptLimit(records, window.windowId, baseAttemptLimit, identityHash);
-      const usage = compact ? directGenerationUsage(records, window.windowId) : undefined;
+      const usage = compact ? directGenerationUsage(records, window.windowId, undefined, protocol === "direct-translation-8") : undefined;
       const budget = compact ? directTokenBudget(records, window.windowId, identityHash) : undefined;
       if (!compact && requests.length < limit && limit === baseAttemptLimit) return [];
       if (compact && !requests.length) return [];

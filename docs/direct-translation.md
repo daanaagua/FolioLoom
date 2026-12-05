@@ -20,14 +20,38 @@ typed naming entries when new or changed names occur. The parser requires exact 
 valid Unicode and unchanged EPUB slots. These are structural checks, not a claim
 that every sentence has been semantically verified.
 
+## Continuity and dialogue structure
+
+Protocol 7 recalls exact locked names first and carries up to 300 characters of the preceding settled translation within a section. The wave freezes this context across restart. Fragment planning accounts for reasoning effort and caps visible output at 8,500 estimated tokens. A locked name with one referent and matching source and target counts can acquire position receipts directly from the text. Explicit receipts remain available for repeated or ambiguous renderings.
+
+Protocol 8 also normalizes deterministic mixed Chinese curly quotes in prose. When one to three paragraphs in a valid batch show opening narration inside dialogue or an unmatched opening quote, each can receive one targeted translation with the window source and shared names. An unresolved signal, invalid response or failed conservation check retains the valid first translation. Titles, contents, layout-only paragraphs, literal apostrophes and continued quotations have separate handling. Use `--direct-protocol 7` to create a run with the preceding protocol. Resume always uses the recorded protocol.
+
+## Optional overview polish
+
+From the `folioloom` directory, supply the source manifest and the completed protocol 4–8 run. The configuration is the same native provider configuration used for translation.
+
+```sh
+npm run book -- polish scan --manifest project/source_manifest.json --store project/book.db --run RUN
+npm run book -- polish report --manifest project/source_manifest.json --store project/book.db --run RUN --config config.yaml --output decisions --max-calls 24 --max-tokens 120000
+npm run book -- polish run --manifest project/source_manifest.json --store project/book.db --run RUN --config config.yaml --output repairs --max-calls 80 --max-tokens 300000
+npm run book -- polish status --output repairs
+```
+
+- **L0** normalizes unambiguous quotation marks locally. Contents, headings, title pages, slots and layout spaces are protected.
+- **L1** allows one whole-paragraph proposal and a separate ACCEPT/KEEP comparison. Existing dialogue, whitespace, EPUB slots and receipt coordinates must survive.
+- **L2** admits a replacement only for an observed old rendering and an attested standard. Exact source counts, compound titles, overlapping names and a contextual ACCEPT/KEEP decision constrain the edits.
+- **L3** lists competing renderings, counts, bilingual excerpts and classifications in `polish-report.json` and `polish-report.md`. Ambiguous and punning terms stay in the report. Automatic terminology changes require a high-confidence single concept and an observed standard at least as frequent as the old form.
+
+`book run` accepts `--post-polish off|report|auto`. The default is `off`. Both enabled modes require explicit `--max-calls` and `--max-tokens` and start only after translation completes. Each output directory binds one mode, input version, model and budget. Reports include actual usage and any unapplied candidates. Interrupted calls retain their reservation. Eligible edits publish in a single transaction with new block versions and remapped naming receipts. Earlier translations remain in the store.
+
 ## Versioned naming corrections
 
-New native runs use `direct-translation-6`. Existing protocol 1–5 runs retain their
+New native runs use `direct-translation-8`. Existing protocol 1–7 runs retain their
 recorded prompt and identity. Protocol 3 also preserves accepted local wave-plan
 names when a repair omits unchanged entries, provided their source evidence and
 rendering still match the final paragraph.
 
-Protocols 4–6 include three bounded naming fields in the normal translation response:
+Protocols 4–8 include three bounded naming fields in the normal translation response:
 
 - `names`: new typed entries with source evidence and a local ID, up to 48.
   An optional entity `sense` distinguishes explicitly different referents.

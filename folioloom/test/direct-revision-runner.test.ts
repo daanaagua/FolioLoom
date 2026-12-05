@@ -136,7 +136,7 @@ for (const format of ["txt", "epub"]) test("continuity aligns waves and isolates
   const tail = "回".repeat(304) + "前段收尾";
   f.respond(p => ({ paragraphs: p.paragraphs.map(([id, s]) => [id, s.replace(/Passage 0\.31|Passage \d+\.\d+|Chapter \d+/u, s =>
     s === "Passage 0.31" ? tail : "已译" + s)]) }));
-  const result = await runBook(f.options);
+  const result = await runBook({ ...f.options, directProtocolVersion: "direct-translation-7" });
   assert.equal(result.outcome, "completed");
   assert.deepEqual(result.waves.slice(0, 3).map(w => w.windowIds.length), [1, 1, 2]);
   const byStart = new Map(f.prompts.map(p => [stripEpubStructuralMarkers(p.paragraphs[0]![1]), p]));
@@ -236,4 +236,75 @@ test("resume requires the settled target, source neighbors and recalled referenc
     assert.equal(resumed.directRecords("continuity").findLast(r => r.kind === "request")!.key, key(referenceNames, readOnlyContext, translation));
     assert.equal(resumed.activeTranslations("continuity").at(-1)!.text, translation);
   } finally { resumed.close(); }
+});
+
+for (const choice of ["repair", "keep", "invalid"] as const) test("protocol 8 soft structural retry: " + choice, async t => {
+  const f = await continuityFixture(t, [["Chapter 1", 'Raven nodded. “Come back.”', 'Another paragraph.']]);
+  f.respond(p => {
+    const targeted = "structuralContext" in p;
+    if (targeted) {
+      assert.equal(p.paragraphs.length, 1);
+      assert.match(JSON.stringify(p.structuralContext), /Another paragraph/);
+      if (choice === "invalid") return { paragraphs: [] };
+    }
+    return { paragraphs: p.paragraphs.map(([id,s]) => [id, s.includes("Raven")
+      ? (targeted && choice === "repair" ? "渡鸦点头。“回来。”" : "“回来。”") : "章节"]) };
+  });
+  assert.equal((await runBook(f.options)).outcome, "completed");
+  const db = LosslessBookStore.openReadOnly(f.options.storePath);
+  try {
+    assert.equal((db.listTranslationRuns()[0]!.metadata as any).workflow.version, "direct-translation-8");
+    const records = db.directRecords("continuity");
+    assert.equal(records.filter(r => r.kind === "request").length, 2);
+    assert.equal(records.filter(r => r.kind === "split").length, 0);
+    assert.ok(db.activeTranslations("continuity").some(t => t.text.includes(choice === "repair" ? "渡鸦点头。“回来。”" : "“回来。”")));
+  } finally { db.close(); }
+});
+
+test("overview polish on protocol 7 versions accepted text and migrates receipts exactly once", async t => {
+  const { runOverviewPolish, scanOverviewPolish } = await import("../src/fullbook/overview-polish-runner.js");
+  const f = await continuityFixture(t, [["Chapter 1", 'Raven nodded. “Come back, Cedar.”', 'She said, “Done.”']]);
+  f.respond(p => ({ paragraphs: p.paragraphs.map(([id,s]) => [id, s.startsWith("Raven") ? "“回来，锡达。”" : s.startsWith("She") ? "她说：“好了’”" : "第一章 标题"]),
+    names: [{ id: "new1", source: "Cedar", target: "锡达", kind: "person", scope: "book", evidence: { paragraphId: 1, quote: "Cedar" } }],
+    nameUses: [["new1", 1]] }));
+  assert.equal((await runBook({ ...f.options, directProtocolVersion: "direct-translation-7" })).outcome, "completed");
+  const base = { runId: "continuity", storePath: f.options.storePath, manifestPath: f.options.manifestPath };
+  const plan = await scanOverviewPolish(base);
+  assert.equal(plan.candidates.length, 2);
+  const faux = fauxProvider(); let calls = 0;
+  faux.setResponses([() => { calls++; return fauxAssistantMessage(JSON.stringify({ translation: "渡鸦点头。“回来，锡达。”" })); },
+    () => { calls++; return fauxAssistantMessage('{"action":"ACCEPT"}'); }]);
+  const options = { ...base, mode: "auto" as const, output: join(dirname(base.storePath), "polish"),
+    limits: { maxCalls: 2, maxTokens: 32000 }, runtime: { model: faux.getModel(), streamFn: faux.provider.streamSimple.bind(faux.provider) } };
+  const report = await runOverviewPolish(options);
+  assert.equal(report.state,"applied"); assert.equal(report.changes.length,2);
+  assert.equal(report.budget.calls,2); assert.ok(report.budget.knownTokens > 0);
+  assert.deepEqual(await runOverviewPolish(options), JSON.parse(JSON.stringify(report)));
+  assert.equal(calls,2);
+  const db = LosslessBookStore.openReadOnly(base.storePath);
+  try {
+    const w = db.directRecords(base.runId).filter(r => r.kind === "name_revision_commit").at(-1)!.payload.windows as { result: RevisionTranslation }[];
+    const use = w[0]!.result.nameUses.find(u => u.target === "锡达")!;
+    const text = w[0]!.result.paragraphs.find(([id]) => id === use.paragraphId)![1];
+    assert.equal(text.slice(use.start,use.end),"锡达");
+    assert.equal(text,"渡鸦点头。“回来，锡达。”");
+    assert.ok(db.activeTranslations(base.runId).some(b => b.version > 1 && b.text.includes("第一章 标题")));
+  } finally { db.close(); }
+});
+
+test("a crowded protocol 8 batch retains valid translations without a repair cascade", async t => {
+  const f = await continuityFixture(t,[Array.from({length:4},(_,i) => 'A bird nodded. “Call '+i+'.”')]);
+  f.respond(p => ({ paragraphs: p.paragraphs.map(([id])=>[id,"“叫吧。”"]) }));
+  assert.equal((await runBook(f.options)).outcome,"completed");
+  assert.equal(f.prompts.length,1);
+});
+
+test("early protocol 7 identities retain their prompt and naming evidence", async () => {
+  const { DIRECT_EARLY_CONTINUITY_PROMPT, parseCompactTranslation } = await import("../src/fullbook/direct-compact.js");
+  assert.equal(directHash(DIRECT_EARLY_CONTINUITY_PROMPT),"7bf1aaa16a756850dd949ced906b6a939900a5aa95122e3d67e77334ffbf00d7");
+  const source = [{ id:"p0",blockId:"b",source:"Cedar returned." }];
+  const text = JSON.stringify({ paragraphs:[[0,"锡达回来了。"]], names:[{ id:"new1",kind:"person",scope:"book",sense:"a traveller",
+    source:"Cedar",target:"锡达",evidence:{paragraphId:0,quote:"Cedar"} }] });
+  assert.equal(parseCompactTranslation(text,source,[],true,true,true).names[0]!.sense,"a traveller");
+  assert.equal(parseCompactTranslation(text,source,[],true,true).names[0]!.sense,undefined);
 });

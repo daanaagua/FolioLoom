@@ -64,7 +64,7 @@ routes silently. Native direct preflight must succeed before reserving attempts.
 ## Native workflow and task context
 
 In v1.11 and later, new native CLI runs default to direct translation. Use
-`--workflow direct`: new direct-translation-6 runs return typed names with source
+`--workflow direct`: new direct-translation-8 runs return typed names with source
 paragraph evidence alongside translation. Stable entities become book-scoped
 constraints; distinctive terms remain sense-bearing contextual preferences.
 Ordinary or uncertain entries are excluded. SQLite-backed fixed waves collect

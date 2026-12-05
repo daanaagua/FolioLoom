@@ -461,6 +461,7 @@ export function epubStructuralTranslationError(
 export function analyzeEpubXhtml(
   xml: string,
   documentOrdinal: number,
+  onBlock?: (tag: string, block: EpubXhtmlBlock) => void,
 ): EpubXhtmlAnalysis {
   if (!Number.isSafeInteger(documentOrdinal) || documentOrdinal < 0) {
     throw new TypeError("documentOrdinal must be a non-negative safe integer");
@@ -492,6 +493,7 @@ export function analyzeEpubXhtml(
         slots: [],
         plainTextRange: plain.range,
       });
+      onBlock?.(element.localName, blocks[ordinal]!);
       continue;
     }
     const slots = parts.map((part, slotOrdinal): EpubXhtmlSlot => {
@@ -511,6 +513,7 @@ export function analyzeEpubXhtml(
         `${slot.openMarker}${slot.sourceText}${slot.closeMarker}`).join(""),
       slots,
     });
+    onBlock?.(element.localName, blocks[ordinal]!);
   }
   return {
     schema: "folioloom-epub-xhtml-slots-v1",

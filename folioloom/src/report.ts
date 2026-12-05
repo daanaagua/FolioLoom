@@ -992,7 +992,7 @@ export function auditLosslessBookExport(
     ...ledgerIncidents,
   ])].sort();
   const direct = store.directRecords(runId);
-  const revisioned = ["direct-translation-4", "direct-translation-5", "direct-translation-6", "direct-translation-7"].includes((store.listTranslationRuns().find(r => r.runId === runId)?.metadata as any)?.workflow?.version);
+  const revisioned = ["direct-translation-4", "direct-translation-5", "direct-translation-6", "direct-translation-7", "direct-translation-8"].includes((store.listTranslationRuns().find(r => r.runId === runId)?.metadata as any)?.workflow?.version);
   const unpublishedNaming = revisioned && direct.some(r => r.kind === "name_wave" && !direct.some(c => c.kind === "name_revision_commit"
     && direct.some(p => p.kind === "name_revision_plan" && p.payload.waveKey === r.key && c.payload.planKey === p.key)));
   if (unpublishedNaming) incidentCodes.push("DIRECT_NAMING_WAVE_PENDING");

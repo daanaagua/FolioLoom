@@ -6,18 +6,19 @@
 
 FolioLoom is an open-source AI translation engine for novels and other long-form fiction. It treats source integrity, narrative memory, entity aliases, terminology continuity, local style, and failure recovery as one auditable pipeline, so complex books can remain consistent and traceable after chunking, parallel execution, and long-running translation sessions.
 
-The current version is **FolioLoom v1.14.0**. The production TypeScript core lives in [`folioloom/`](folioloom/). Python code at the repository root primarily provides TXT, Markdown, DOCX, and EPUB input adapters and preserves the V1–V4 research history.
+The current version is **FolioLoom v1.15.0**. The production TypeScript core lives in [`folioloom/`](folioloom/). Python code at the repository root primarily provides TXT, Markdown, DOCX, and EPUB input adapters and preserves the V1–V4 research history.
 
-v1.14.0 reconciles native Chat token usage and introduces direct protocol 6. Fragments can translate concurrently against a frozen glossary, within request and token limits, then merge in source order. Read-only audits fetch related rows in batches. Custom endpoints support Chat or Responses, with separate desktop credentials per URL and explicit controls for LAN HTTP and keyless local servers. Existing runs resume on their recorded protocol. See the [release notes](docs/releases/v1.14.0.md), [direct translation](docs/direct-translation.md) and [provider setup](docs/provider-network.md).
+Protocols 7 and 8 carry settled dialogue context between windows and infer position receipts for unambiguous locked names. Protocol 8 can retranslate a paragraph once when the opening narration or dialogue boundary appears incomplete. Optional `book polish` scans completed runs and produces terminology decisions or versioned edits. [Release notes](docs/releases/v1.15.0.md) · [Direct translation](docs/direct-translation.md)
 
 New imports retain source-scope certificates, and excerpts can account for every original section. Optional `book review scan/run/status` commands provide a free risk scan and separately budgeted, read-only semantic comparisons. See [source scope and omission review](docs/source-scope-and-review.md).
 
 - ✓ **Partial mitigation for DeepSeek's mistaken copyright refusals:** caller-supplied source and usage context can now accompany translation, research, repair and supervision through the desktop task-context field or `--task-context-file`. Clear, truthful context helps address refusals based on unsupported assumptions about the task. This is a prompt-context correction, not a change to DeepSeek's policies or a guarantee against future refusals; it does not infer rights or invent authorization.
 
-## What v1.14.0 can do
+## What v1.15.0 can do
 
 New CLI tasks use `--workflow direct` by default; the desktop offers the same path with legacy supervision disabled. Structural validation, durable responses, bounded transport recovery and export remain active. The advanced supervision, evolving knowledge and revalidation features below remain available through `--workflow supervised` and existing runs.
 
+- Select `--post-polish report` for a bilingual terminology decision sheet or `auto` for verified, versioned repairs. The default is `off`.
 - Build a lossless source ledger with hashes and positional mappings.
 - Use embedded Pi to approve bounded batches, query source evidence, review selected candidates and request grounded repairs, while the kernel retains budgets, validation and commits.
 - Translate logical windows serially or with bounded concurrency, then resume safely after interruption.

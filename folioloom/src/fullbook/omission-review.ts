@@ -1,3 +1,4 @@
+import { structureFacts } from "./polish-structure.js";
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../knowledge/knowledge-store.js";
 import { semanticParagraphSpans } from "../text/paragraph-spans.js";
@@ -69,6 +70,7 @@ export function omissionRiskSignals(source: string, target: string, language: st
   if (sourceNumbers.some(n => !targetNumbers.has(n) && !(chineseInteger(Number(n)) && target.includes(chineseInteger(Number(n))!))))
     reasons.push("number_difference");
   if (language === "en") {
+    if (structureFacts(source, target).includes("opening_narration_quoted")) reasons.push("opening_narration_quoted");
     const words = source.match(/\b[\p{L}’'-]+\b/gu)?.length ?? 0;
     const targetUnits = /\p{Script=Han}/u.test(target) ? (target.match(/\p{L}|\p{N}/gu)?.length ?? 0) : (target.match(/\S+/gu)?.length ?? 0);
     if (words >= 40 && targetUnits < words * 0.65) reasons.push("severe_compression");

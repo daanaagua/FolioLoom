@@ -7,6 +7,7 @@ import { hasInvalidUnicodeScalar, hasProhibitedFormatControl } from "../text/sem
 
 export const DIRECT_COMPACT_VERSION = "direct-translation-5";
 export const DIRECT_ORDINAL_VERSION = "direct-translation-6";
+export const DIRECT_POLISH_VERSION = "direct-translation-8";
 export const DIRECT_CONTINUITY_VERSION = "direct-translation-7";
 // Keep the protocol-four prompt immutable for exact resume identity.
 export const DIRECT_COMPACT_SYSTEM_PROMPT = DIRECT_REVISION_SYSTEM_PROMPT.split("\n").filter(line =>
@@ -24,6 +25,13 @@ export const DIRECT_ORDINAL_SYSTEM_PROMPT = DIRECT_COMPACT_SYSTEM_PROMPT
   .replaceAll('"paragraph-id"', "0").replaceAll('"paragraphId":"id"', '"paragraphId":0')
   + "\nParagraph IDs are zero-based JSON integers local to this request. Copy each ID exactly, including in naming evidence and uses.";
 
+// An early protocol-7 run is selected only when its entire recorded identity matches.
+export const DIRECT_EARLY_CONTINUITY_PROMPT = [
+  DIRECT_ORDINAL_SYSTEM_PROMPT,
+  "previousTarget 是紧邻上一段的定稿中文，仅用于对齐对话语气、人称和行文衔接。不要重复或续写。",
+  "对无同形异义的 locked sharedNames，若标准 target 至少两个字符，且在本段译文的出现次数与原文 source 精确整词命中次数相等且大于零，可省略相应 nameUses，由程序推导坐标。new1 等新词、包装或变形译名、多义词及次数不等时仍须申报。",
+].join("\n");
+
 export const DIRECT_CONTINUITY_SYSTEM_PROMPT = [
   ...DIRECT_ORDINAL_SYSTEM_PROMPT.split("\n").filter(line => !line.startsWith("Use locked shared names") && !line.startsWith("When new source evidence")),
   "同一指代沿用 locked 译名，勿推断别名或合并同形异义词。新证据支持更改模型所定专名时，在译文使用新译名并提交 nameChanges，附当前修订号和原文引证，最多 8 条。勿改用户定名或借新词条绕过修订。",
@@ -38,13 +46,13 @@ function referenceName(n: DirectName): DirectName {
     ...(n.scope ? { scope: n.scope } : {}), ...(n.sense ? { sense: n.sense.trim() } : {}), ...(n.policy ? { policy: n.policy } : {}) };
 }
 
-export function recalledReferences(names: DirectName[], paragraphs: DirectParagraph[], shared: DirectName[]): DirectName[] {
+export function recalledReferences(names: DirectName[], paragraphs: DirectParagraph[], shared: DirectName[], earlyContinuity = false): DirectName[] {
   const references = new Map<string, DirectName>();
   const exact = Map.groupBy(shared, name => name.source);
   const preferredTerms = relevantDirectNames(shared.filter(n => n.policy === "preferred" && n.kind === "term"), paragraphs);
   for (const name of recallDirectNames(names, paragraphs)) {
     if (exact.get(name.source)?.some(n => n.sense === name.sense)) continue;
-    if (name.policy === "preferred" && name.kind === "term" && !paragraphs.some(p => directSourceContains(p.source, name.source))
+    if (!earlyContinuity && name.policy === "preferred" && name.kind === "term" && !paragraphs.some(p => directSourceContains(p.source, name.source))
       && preferredTerms.some(n => matchesFoldedNameForm(n.source, name.source))) continue;
     const reference = referenceName(name);
     references.set(JSON.stringify(reference), reference);
@@ -116,7 +124,7 @@ function normalizeDeclaredNames(declared: DirectName[], catalog: VersionedName[]
 }
 
 function inferLockedReceipts(rows: unknown, source: DirectParagraph[], catalog: VersionedName[], declared: DirectName[],
-  uses: CompactUse[], changes: { nameId: string; target?: unknown }[]): CompactUse[] {
+  uses: CompactUse[], changes: { nameId: string; target?: unknown }[], earlyContinuity: boolean): CompactUse[] {
   const spellings = Map.groupBy([...catalog, ...declared], n => typeof n?.source === "string" ? n.source.trim() : undefined);
   const proposals = Map.groupBy(changes, change => change.nameId);
   const eligible: Array<{ name: VersionedName; target: string }> = [];
@@ -125,7 +133,7 @@ function inferLockedReceipts(rows: unknown, source: DirectParagraph[], catalog: 
     let target = name.target.trim();
     const group = proposals.get(name.nameId);
     if (group) {
-      if (group.length !== 1 || typeof group[0]?.target !== "string") continue;
+      if (earlyContinuity || group.length !== 1 || typeof group[0]?.target !== "string") continue;
       target = group[0].target.trim();
       if (equivalentDirectRendering(name.source, name.target, target)) continue;
     }
@@ -167,7 +175,7 @@ function inferLockedReceipts(rows: unknown, source: DirectParagraph[], catalog: 
 }
 
 /** Expand request-local associations before evidence and coordinate validation. */
-export function expandCompactResponse(raw: string, source: DirectParagraph[], shared: DirectName[], ordinalIds = false, inferLockedUses = false) {
+export function expandCompactResponse(raw: string, source: DirectParagraph[], shared: DirectName[], ordinalIds = false, inferLockedUses = false, earlyContinuity = false) {
   const data = directResponseData(raw);
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new DirectOutputError("response is not an object");
   if (ordinalIds) {
@@ -188,11 +196,11 @@ export function expandCompactResponse(raw: string, source: DirectParagraph[], sh
   }
   const catalog = shared.map(versionedName);
   const declared = Array.isArray(data.names) ? data.names : [];
-  if (inferLockedUses) normalizeDeclaredNames(declared, catalog);
+  if (inferLockedUses && !earlyContinuity) normalizeDeclaredNames(declared, catalog);
   const byAlias = new Map(catalog.map((n, i) => [`n${i}`, n]));
   const fullId = (id: unknown) => typeof id === "string" ? byAlias.get(id)?.nameId ?? id : id;
   const changes = (Array.isArray(data.nameChanges) ? data.nameChanges : []).map((c: any) => ({ ...c, nameId: fullId(c?.nameId) }));
-  const spelling = (n: DirectName | undefined) => inferLockedUses && typeof n?.source === "string" ? n.source.trim() : n?.source;
+  const spelling = (n: DirectName | undefined) => inferLockedUses && !earlyContinuity && typeof n?.source === "string" ? n.source.trim() : n?.source;
   const bySpelling = Map.groupBy([...catalog, ...declared], spelling);
   const uses = (Array.isArray(data.nameUses) ? data.nameUses : []).map((use: any) => {
     if (!Array.isArray(use)) return { ...use, nameId: fullId(use?.nameId) };
@@ -208,19 +216,19 @@ export function expandCompactResponse(raw: string, source: DirectParagraph[], sh
     }
     const sourceForm = spelling(name);
     const homonyms = bySpelling.get(sourceForm) ?? [];
-    const sameRendering = inferLockedUses && quote === undefined && typeof sourceForm === "string" && typeof name?.target === "string" && !!name.target.trim()
+    const sameRendering = inferLockedUses && !earlyContinuity && quote === undefined && typeof sourceForm === "string" && typeof name?.target === "string" && !!name.target.trim()
       && homonyms.every(n => typeof n?.target === "string" && n.target.trim() && equivalentDirectRendering(sourceForm, name.target, n.target));
     const attestation = quote ?? (homonyms.length === 1 || sameRendering ? sourceForm : undefined);
     return { nameId: fullId(id), paragraphId, target, occurrence, quote: attestation };
   });
   if (!inferLockedUses) return { ...data, nameUses: uses, nameChanges: changes };
   // The 256-use wire limit applies to model declarations. Host coordinates still pass the same validator.
-  const inferred = uses.length <= 256 ? inferLockedReceipts(data.paragraphs, source, catalog, declared, uses, changes) : [];
+  const inferred = uses.length <= 256 ? inferLockedReceipts(data.paragraphs, source, catalog, declared, uses, changes, earlyContinuity) : [];
   return { ...data, nameUses: uses.concat(inferred), nameChanges: changes, inferredUseCount: inferred.length };
 }
 
-export function parseCompactTranslation(raw: string, source: DirectParagraph[], shared: DirectName[], ordinalIds = false, inferLockedUses = false) {
-  const data = expandCompactResponse(raw, source, shared, ordinalIds, inferLockedUses);
+export function parseCompactTranslation(raw: string, source: DirectParagraph[], shared: DirectName[], ordinalIds = false, inferLockedUses = false, earlyContinuity = false) {
+  const data = expandCompactResponse(raw, source, shared, ordinalIds, inferLockedUses, earlyContinuity);
   return parseRevisionTranslation(JSON.stringify(data), source, shared, inferLockedUses ? data.inferredUseCount : 0);
 }
 
@@ -258,7 +266,7 @@ export function planDirectFragments(p: DirectParagraph[], names: DirectName[], m
   return result;
 }
 
-export function directGenerationUsage(records: readonly DirectRecord[], windowId: string, isInFlight?: (requestId: string) => boolean) {
+export function directGenerationUsage(records: readonly DirectRecord[], windowId: string, isInFlight?: (requestId: string) => boolean, polish = false) {
   const requests = records.filter(r => r.kind === "request" && r.windowId === windowId);
   const successes = requests.filter(r => records.some(v => v.kind === "fragment_result" && v.payload.requestId === r.id && v.payload.accepted === true)).length;
   const chargedTokens = requests.reduce((n, r) => {
@@ -266,5 +274,7 @@ export function directGenerationUsage(records: readonly DirectRecord[], windowId
     const actual = Number(response?.payload.totalTokens ?? 0), predicted = Number(r.payload.predictedTokens ?? 0);
     return n + (response?.payload.usageComplete === true && !isInFlight?.(r.id) ? actual : Math.max(actual, predicted));
   }, 0);
-  return { requests: requests.length, successes, failures: requests.length - successes, chargedTokens };
+  const softFailures = polish ? requests.filter(r => r.payload.softStructure === true && !records.some(v =>
+    v.kind === "fragment_result" && v.payload.requestId === r.id && v.payload.accepted === true)).length : 0;
+  return { requests: requests.length, successes, failures: requests.length - successes - softFailures, chargedTokens };
 }

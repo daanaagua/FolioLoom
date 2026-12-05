@@ -81,6 +81,8 @@ import { SourceIntegrityError, SourceLedger } from "./source/source-ledger.js";
 import { importSource } from "./source/source-importer.js";
 import { createScopePlan, type SourceScopePlan, type SourceScopeCertificate } from "./source/source-scope.js";
 import { buildOmissionReviewPlan, validateOmissionReviewPlan, type OmissionReviewPlan } from "./fullbook/omission-review.js";
+import { polishStatus, runOverviewPolish, scanOverviewPolish } from "./fullbook/overview-polish-runner.js";
+import type { PolishLimits } from "./fullbook/polish-budget.js";
 import { loadOmissionReviewInput, readOmissionReviewStatus, runOmissionReview } from "./fullbook/omission-review-runner.js";
 import { annotateStructure } from "./source/structure-annotator.js";
 import { LosslessBookStore } from "./storage/lossless-book-store.js";
@@ -109,6 +111,7 @@ export type CliCommand =
   | "book-doctor"
   | "book-audit"
   | "book-scope"
+  | "book-polish-scan" | "book-polish-run" | "book-polish-status"
   | "book-review-scan"
   | "book-review-run"
   | "book-review-status"
@@ -128,6 +131,9 @@ export type CliCommand =
   | "book-retrofit-rollback";
 
 export interface CliOptions {
+  directProtocolVersion?: LosslessBookRunOptions["directProtocolVersion"];
+  postPolish?: "off" | "report" | "auto";
+  polishLimits?: PolishLimits;
   reviewMaxCandidates?: number;
   reviewSamples?: number;
   reviewSeed?: string;
@@ -376,6 +382,15 @@ function positiveFlag(
     throw new Error(`${name} must be a positive integer`);
   }
   return parsed;
+}
+
+function polishLimits(values: ReadonlyMap<string, string>): PolishLimits {
+  const limit = (flag: string) => {
+    const raw = values.get(flag);
+    if (!raw || !/^\d+$/u.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error(flag + " must be an explicit nonnegative integer");
+    return Number(raw);
+  };
+  return { maxCalls: limit("--max-calls"), maxTokens: limit("--max-tokens") };
 }
 
 function runModeFlag(
@@ -807,6 +822,19 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     }
     throw new Error(`unknown book retrofit action: ${String(operation)}`);
   }
+  if (action === "polish") {
+    const sub = argv[2];
+    if (!["scan", "report", "run", "status"].includes(sub ?? "")) throw new Error("book polish requires scan, report, run or status");
+    const flags = sub === "status" ? ["--output"] : ["--manifest", "--store", "--run", "--output"];
+    if (sub === "report" || sub === "run") flags.push("--config", "--opencode-auth", "--max-calls", "--max-tokens");
+    const { values } = parseFlags(argv.slice(3), "book polish " + sub, flags);
+    const output = pathValue(values, "--output", sub !== "scan");
+    if (sub === "status") return { command: "book-polish-status", output };
+    const common = { manifest: pathValue(values, "--manifest"), store: pathValue(values, "--store"), runId: identifierValue(values, "--run", true), output };
+    if (sub === "scan") return { command: "book-polish-scan", ...common };
+    return { command: "book-polish-run", ...common, postPolish: sub === "report" ? "report" : "auto", polishLimits: polishLimits(values),
+      config: pathValue(values, "--config"), openCodeAuth: pathValue(values, "--opencode-auth", false) };
+  }
   if (action === "review") {
     const sub = argv[2];
     if (!["scan", "run", "status"].includes(sub ?? "")) throw new Error("book review requires scan, run or status");
@@ -1010,7 +1038,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
         "--runtime-profile-store",
         "--worker", "--codex-model", "--codex-context-window",
         "--codex-max-output-tokens", "--codex-executable", "--worker-profile",
-        "--supervisor", "--task-context-file", "--delivery-mode", "--chapter-review", "--planning-mode", "--workflow",
+        "--supervisor", "--task-context-file", "--delivery-mode", "--chapter-review", "--planning-mode", "--workflow", "--direct-protocol", "--post-polish", "--max-calls", "--max-tokens",
       ],
     );
     const explicitProfile = optimizationProfileFlag(
@@ -1038,6 +1066,16 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     const worker = rawWorker as "codex" | "external" | undefined;
     const workflow = identifierValue(values, "--workflow");
     if (workflow !== undefined && workflow !== "direct" && workflow !== "supervised") throw new Error("--workflow must be direct or supervised");
+    const protocol = identifierValue(values, "--direct-protocol");
+    if (protocol && !/^(?:direct-translation-)?[1-8]$/u.test(protocol)) throw new Error("invalid --direct-protocol");
+    const directProtocolVersion = protocol ? ("direct-translation-" + protocol.at(-1)) as CliOptions["directProtocolVersion"] : undefined;
+    const postPolish = identifierValue(values, "--post-polish");
+    if (postPolish !== undefined && postPolish !== "off" && postPolish !== "report" && postPolish !== "auto") throw new Error("invalid --post-polish");
+    const polishEnabled = postPolish === "report" || postPolish === "auto";
+    if (!polishEnabled && (values.has("--max-calls") || values.has("--max-tokens"))) throw new Error("polish budgets require --post-polish report or auto");
+    if ((directProtocolVersion || polishEnabled) && (workflow === "supervised" || worker || values.has("--planning-mode") ||
+      values.get("--supervisor") === "bounded" || values.get("--chapter-review") === "bounded")) throw new Error("polish and direct protocols require native direct translation");
+    if (polishEnabled && protocol && Number(protocol.at(-1)) < 4) throw new Error("polish requires protocol 4 or later");
     const namingReference = pathValue(values, "--naming-reference", false);
     if (namingReference && (workflow === "supervised" || worker !== undefined || values.has("--planning-mode")
       || values.get("--supervisor") === "bounded" || values.get("--chapter-review") === "bounded"))
@@ -1095,6 +1133,8 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     }
     return {
       command: "book-run",
+      ...(directProtocolVersion ? { directProtocolVersion } : {}), ...(postPolish ? { postPolish } : {}),
+      ...(polishEnabled ? { polishLimits: polishLimits(values) } : {}),
       ...(namingReference === undefined ? {} : { namingReference }),
       ...(workflow === undefined ? {} : { workflow }),
       ...(planningMode === undefined ? {} : { planningMode }),
@@ -1275,6 +1315,23 @@ export async function main(
   dependencyOverrides: Partial<CliRuntimeDependencies> = {},
 ): Promise<void> {
   const options = parseArgs(argv);
+  if (options.command === "book-polish-status") {
+    console.log(JSON.stringify(polishStatus(requireOption(options, "output")), null, 2)); return;
+  }
+  if (options.command === "book-polish-scan" || options.command === "book-polish-run") {
+    const base = { storePath: requireOption(options, "store"), runId: requireOption(options, "runId"), manifestPath: requireOption(options, "manifest") };
+    if (options.command === "book-polish-scan") {
+      const result = JSON.stringify(await scanOverviewPolish(base), null, 2);
+      if (options.output) writeFileSync(options.output, result + "\n", { flag: "wx" });
+      console.log(result); return;
+    }
+    const primary = buildTranslationRuntimeSet(loadRuntimeConfig(options), "quality", {
+      createModel: dependencyOverrides.createModel ?? createConfiguredModel, createStreamFn: dependencyOverrides.createStreamFn ?? createConfiguredStreamFn,
+    }).primary;
+    const report = await runOverviewPolish({ ...base, output: requireOption(options, "output"), mode: options.postPolish === "report" ? "report" : "auto",
+      runtime: primary, limits: options.polishLimits! });
+    console.log(JSON.stringify(report, null, 2)); return;
+  }
   if (options.command === "book-review-status") {
     console.log(JSON.stringify(readOmissionReviewStatus(requireOption(options, "output")), null, 2)); return;
   }
@@ -1640,6 +1697,7 @@ export async function main(
       ? "source" : "supervised");
     const chapterReviewMode = options.chapterReviewMode
       ?? (planningMode === "source" || (selectedRun?.metadata as { chapterReview?: { mode?: string } } | undefined)?.chapterReview?.mode === "bounded" ? "bounded" : "off");
+    if ((options.directProtocolVersion || options.polishLimits) && workflow !== "direct") throw new Error("selected run requires supervised workflow");
     if (options.namingReference && workflow !== "direct") throw new Error("--naming-reference requires native direct translation");
     const namingReferences = options.namingReference ? loadNamingReferences(options.namingReference) : undefined;
     const style = loadStyleProfile({
@@ -1689,7 +1747,7 @@ export async function main(
     } | undefined;
     // Older CLI aliases used the DeepSeek wire adapter. Keep its identity when resuming them.
     const legacyDeepSeek = savedNative?.cliEndpoint === undefined && (
-      (!["direct-translation-6", "direct-translation-7"].includes(savedNative?.workflow?.version ?? "")
+      (!["direct-translation-6", "direct-translation-7", "direct-translation-8"].includes(savedNative?.workflow?.version ?? "")
         && savedNative?.translationRuntime?.primary?.provider === "folioloom-deepseek")
       || (workflow === "supervised" && savedNative?.createdBy === "book-cli")
     );
@@ -1739,6 +1797,7 @@ export async function main(
     try {
       result = await bookRunner({
         workflow,
+        ...(options.directProtocolVersion ? { directProtocolVersion: options.directProtocolVersion } : {}),
         planningMode,
         supervisorMode,
         chapterReviewMode,
@@ -1804,6 +1863,10 @@ export async function main(
         schedulerStore.close();
       }
     }
+    const polish = options.polishLimits && (result.outcome === "completed" || result.outcome === "completed_with_warnings")
+      ? await runOverviewPolish({ storePath: requireOption(options, "store"), manifestPath: requireOption(options, "manifest"), runId,
+        mode: options.postPolish === "auto" ? "auto" : "report", limits: options.polishLimits, runtime: runtimeSet.primary,
+        output: join(options.output ?? dirname(requireOption(options, "store")), "polish-" + createHash("sha256").update(runId).digest("hex").slice(0,12) + "-" + options.postPolish) }) : undefined;
     let artifacts: BookArtifactPaths | null = result.artifacts;
     if (options.output !== undefined) {
       const store = new LosslessBookStore(requireOption(options, "store"));
@@ -1816,7 +1879,7 @@ export async function main(
         store.close();
       }
     }
-    console.log(JSON.stringify({ ...result, artifacts }, null, 2));
+    console.log(JSON.stringify({ ...result, artifacts, ...(polish ? { polish } : {}) }, null, 2));
     return;
   }
 

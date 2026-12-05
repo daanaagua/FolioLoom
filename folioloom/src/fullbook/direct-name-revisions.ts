@@ -271,5 +271,5 @@ export function directNamingStatus(store: Pick<LosslessBookStore, "directRecords
     decisions: commits.flatMap(r => (r.payload.decisions as NameRevisionPlan["decisions"]).map(d => ({ ...d, planKey: r.payload.planKey }))),
     pending: commits.flatMap(r => r.payload.pending as NamingIssue[]),
     localPatches: commits.flatMap(r => r.payload.patches as NameRevisionPlan["patches"]),
-    unpublishedWaves: records.filter(r => ["direct-translation-4", "direct-translation-5", "direct-translation-6", "direct-translation-7"].includes(protocol) && r.kind === "name_wave" && !publishedWaves.has(r.key)).map(r => r.key) };
+    unpublishedWaves: records.filter(r => ["direct-translation-4", "direct-translation-5", "direct-translation-6", "direct-translation-7", "direct-translation-8"].includes(protocol) && r.kind === "name_wave" && !publishedWaves.has(r.key)).map(r => r.key) };
 }
